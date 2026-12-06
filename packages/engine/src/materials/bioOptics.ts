@@ -407,56 +407,52 @@ export function createBodyMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
     skirtBand,
   ).mul(tintAttr.y);
 
-  // Segmented flying satin silk ribbons: rich deep royal-cobalt -> translucent indigo-violet satin (ZERO white washout!)
+  // Segmented octopus-like undulating terracotta pleated collar curtains (original warm rust-mahogany palette + alive propulsion!)
   const segRibT = smoothstep(0.35, 1.0, tEdge);
-  const deepIndigo = u.secondaryAccentColor.mul(0.52);
-  const brightCobalt = mix(u.secondaryAccentColor, vec3(0.28, 0.42, 0.92), float(0.45));
-  const segRibColor = mix(deepIndigo, brightCobalt, smoothstep(0.05, 0.88, segRibT));
+  const segRibMask = isSegmented.mul(smoothstep(0.32, 0.44, tEdge));
   const standardBase = mix(
     baseAlbedoFromTint(u, tintAttr.xy),
-    mix(u.bodyColor, segRibColor, smoothstep(0.32, 0.42, tEdge)).mul(tintAttr.y),
+    mix(u.bodyColor, u.accentColor, smoothstep(0.32, 0.44, tEdge)).mul(tintAttr.y),
     isSegmented,
   );
-  // On segmented ribbons, avoid warm/yellow pigment patch tinting so royal cobalt-violet stays pure & rich!
-  const segRibMask = isSegmented.mul(smoothstep(0.32, 0.44, tEdge));
-  const effectiveTone = mix(tone, vec3(1.0), segRibMask.mul(0.85));
+  const effectiveTone = tone;
   const albedo = mix(standardBase, nudiBase, isNudibranch).mul(effectiveTone).mul(shut);
 
   // Glossy liquid metallic-sheen inner ruffle crest + pearlescent translucent outer hem on nudibranch;
-  // rich translucent satin silk sheen on metameric flying ribbons (deep sapphire troughs + luminous cobalt highlights!)
+  // rich translucent mahogany-terracotta sheen on metameric pleated skirt curtains
   const crestIrid = max(
     isNudibranch.mul(max(crestBand.mul(1.15), hemBand.mul(0.75))).mul(u.iridescence),
-    segRibMask.mul(0.46),
+    segRibMask.mul(u.iridescence).mul(0.55),
   );
   const bodyRough = mix(
-    mix(u.beadRoughness, float(0.28), segRibMask),
+    mix(u.beadRoughness, u.accentRoughness, segRibMask),
     mix(mix(u.accentRoughness, float(0.24), hemBand), float(0.14), crestBand),
     isNudibranch.mul(smoothstep(0.14, 0.36, tEdge)),
   );
   const bodyCoat = mix(
-    mix(u.beadClearcoat, float(0.44), segRibMask),
+    mix(u.beadClearcoat, u.accentClearcoat, segRibMask),
     mix(mix(u.accentClearcoat, float(0.42), hemBand), float(0.82), crestBand),
     isNudibranch.mul(smoothstep(0.14, 0.36, tEdge)),
   );
   const bodyCoatRough = mix(
-    mix(u.beadClearcoatRoughness, float(0.28), segRibMask),
+    mix(u.beadClearcoatRoughness, u.accentClearcoatRoughness, segRibMask),
     mix(mix(u.accentClearcoatRoughness, float(0.24), hemBand), float(0.14), crestBand),
     isNudibranch.mul(smoothstep(0.14, 0.36, tEdge)),
   );
 
   // AO: Theo uses `shut * 0.5` on colonies (deep dark inner core);
-  // nudibranch uses full analytical pleat crevice AO; segmented ribbons grade from deep indigo root to luminous satin tip
+  // nudibranch uses full analytical pleat crevice AO; segmented terracotta skirt keeps deep velvet roots & glowing pleated hems
   const nudiAO = mix(u.shadeFloor, float(1.0), shut).clamp(0.0, 1.0);
-  const segRibAO = mix(float(0.32), float(0.92), smoothstep(0.0, 0.52, segRibT));
+  const segRibAO = mix(float(0.36), float(0.95), smoothstep(0.0, 0.65, segRibT));
   const bodyAO = mix(
     mix(shut.mul(0.5), segRibAO, segRibMask),
     nudiAO,
     isNudibranch,
   );
 
-  // Thin backlit SSS on outer ruffled skirt; controlled translucent silk glow on metameric ribbons (never clips white!)
+  // Thin backlit SSS on outer ruffled skirt & translucent terracotta pleated curtains
   const nudiThickness = mix(float(0.28), float(1.15), smoothstep(0.52, 0.98, tEdge));
-  const segThickness = mix(float(0.28), float(0.58), segRibT);
+  const segThickness = mix(float(0.32), float(0.88), segRibT);
 
   const mat = buildBioOpticalMaterial(
     u,
@@ -471,7 +467,6 @@ export function createBodyMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
       clearcoat: bodyCoat,
       clearcoatRoughness: bodyCoatRough,
       iridescence: crestIrid,
-      sheenBoost: segRibMask.mul(0.55),
       matteShell: true,
     },
   );
@@ -498,23 +493,23 @@ export function createBodyMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
     .mul(u.ribbonSwim)
     .mul(isNudibranch);
 
-  // 2) Octopus / Jellyfish flying satin silk ribbon wake on metameric segmented_colony:
-  // Travelling underwater current wave streaming from root to trailing tip + gentle sweeping propulsion stroke!
-  const ribSeed = tintAttr.z.mul(26.18); // [0..2*PI] per-ribbon organic stagger
-  const strokePhase = u.time.mul(2.05).sub(segRibT.mul(3.6)).add(ribSeed.mul(0.45));
+  // 2) Octopus / Jellyfish gliding propulsion wave on metameric terracotta pleated collar curtains:
+  // Rhythmic blooming flare & sweep travelling along the body + undulating down every pleated terracotta curtain!
+  const ribSeed = tintAttr.z.mul(26.18); // [0..2*PI] azimuthal phase around each collar
+  const strokePhase = u.time.mul(2.15).sub(segRibT.mul(2.8)).sub(budCentreWorld.x.mul(1.45));
   const octopusSweep = sin(strokePhase)
-    .mul(0.36)
-    .add(sin(strokePhase.mul(1.85).add(ribSeed)).mul(0.16).mul(segRibT));
+    .mul(0.44)
+    .add(sin(strokePhase.mul(1.6).add(ribSeed)).mul(0.18).mul(segRibT));
   const segFlapAngle = octopusSweep
-    .mul(pow(segRibT, 1.2))
+    .mul(pow(segRibT, 1.15))
     .mul(u.ribbonSwim)
     .mul(isSegmented);
 
   const totalFlapAngle = nudiFlapAngle.add(segFlapAngle);
 
-  // Delicate trailing silk flag-wave ripple perpendicular to ribbon width
-  const tipFlutter = cos(strokePhase.mul(1.35).add(ribSeed))
-    .mul(0.11)
+  // Flowing underwater wake sweep carrying the terracotta skirt tips backward/forward with each pulse
+  const tipFlutter = cos(strokePhase.add(ribSeed.mul(0.5)))
+    .mul(0.085)
     .mul(segRibT.mul(segRibT))
     .mul(u.ribbonSwim)
     .mul(isSegmented);

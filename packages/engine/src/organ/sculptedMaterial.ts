@@ -58,30 +58,35 @@ function motionScale(u: HydraUniforms): any {
  * fluid inertia as the wave propagates outward to the edges.
  */
 function livingDeform(u: HydraUniforms, p: any): any {
+  const isCup = smoothstep(4.5, 4.9, u.archetypeIndex); // 0 = saddle disc cloth wave, 1 = Di-Octo kinetic cup
   const e = motionScale(u).mul(u.bodyFlap.mul(1.85));
   const t = u.time;
   const r2 = p.x.mul(p.x).add(p.z.mul(p.z));
   const r = sqrt(r2.add(0.0001));
   const az = atan(p.z, p.x);
-
-  // Outward-propagating radial cloth wave: center (r=0) leads, outer rim lags behind by r * 1.95 rad!
-  const wavePhase = t.mul(1.65).sub(r.mul(1.95));
-  // Center lifts/drops smoothly; outer rim trails behind with amplified cloth-drape swing
-  const clothY = sin(wavePhase).mul(float(0.11).add(pow(r, 1.35).mul(0.19)));
-  // Subtle organic cloth-edge flutter traveling around the perimeter as the wave reaches the rim
-  const rimFlutter = sin(t.mul(2.15).sub(r.mul(2.6)).add(az.mul(2.0)))
-    .mul(clamp(r2, 0.0, 1.5))
-    .mul(0.032);
-  const lift: any = clothY.add(rimFlutter).mul(e);
-
-  // Inextensible cloth billow: as outer rings swing up or down, they draw slightly inward toward the center
-  const radialContract: any = pow(r, 1.25).mul(abs(sin(wavePhase))).mul(-0.085).mul(e);
   const radDirX: any = p.x.div(r);
   const radDirZ: any = p.z.div(r);
 
+  // 1) Saddle Disc: center-driven cloth wave (center leads, outer rim lags in radial phase & billows inward!)
+  const wavePhase = t.mul(1.65).sub(r.mul(1.95));
+  const clothY = sin(wavePhase).mul(float(0.11).add(pow(r, 1.35).mul(0.19)));
+  const rimFlutter = sin(t.mul(2.15).sub(r.mul(2.6)).add(az.mul(2.0)))
+    .mul(clamp(r2, 0.0, 1.5))
+    .mul(0.032);
+  const saddleLift: any = clothY.add(rimFlutter).mul(e);
+  const saddleRadial: any = pow(r, 1.25).mul(abs(sin(wavePhase))).mul(-0.085).mul(e);
+
+  // 2) Coral Velvet Cup: Anthony Howe Di-Octo kinetic aperture wave (chasing azimuthal torus-breathing ring!)
+  const cupE = motionScale(u).mul(float(0.85).add(u.bodyFlap.mul(0.8)));
+  const diOctoPhase = t.mul(1.55).sub(az.mul(2.0));
+  const cupLift: any = cos(diOctoPhase).mul(r).mul(0.13).mul(cupE);
+  const cupRadial: any = sin(diOctoPhase).mul(r).mul(0.11).mul(cupE);
+
+  const lift: any = mix(saddleLift, cupLift, isCup);
+  const radialShift: any = mix(saddleRadial, cupRadial, isCup);
   const swell = sin(t.mul(0.65).sub(r.mul(1.4))).mul(0.015).mul(motionScale(u));
   return p
-    .add(vec3(radDirX.mul(radialContract), lift, radDirZ.mul(radialContract)))
+    .add(vec3(radDirX.mul(radialShift), lift, radDirZ.mul(radialShift)))
     .add(p.mul(swell));
 }
 
@@ -268,28 +273,50 @@ export function createOrganFingerMaterial(u: HydraUniforms): MeshSSSNodeMaterial
     .mul(mix(float(0.86), float(1.16), seed))
     .mul(float(0.25).add(unfurl.mul(0.75)));
 
-  // Living current: a travelling ripple sweeps across the palisade (neighbours move together),
-  // per-finger jitter keeps it organic, and inertial wake drag makes tips trail body rotation.
+  // Living current:
+  // - Saddle Disc: travelling lateral ripple across the amber rim palisade
+  // - Coral Velvet Cup: Anthony Howe Di-Octo kinetic sculpture vortex (phase-shifted azimuthal eversion wave!)
   const energy = motionScale(u);
   const swayAmt = fingerLen.mul(float(0.3).add(u.sway.mul(0.5))).mul(energy);
   const ripple = u.time.mul(1.35).sub(rootLocal.x.mul(2.4)).sub(rootLocal.z.mul(1.3));
   const wavePhase = ripple.add(seed.mul(1.9));
-  const swaySide = sin(wavePhase).mul(swayAmt).mul(0.55);
-  const swayArch = cos(wavePhase.mul(0.83).add(0.7)).mul(swayAmt).mul(0.4);
+  const cupAz = atan(rootLocal.z, rootLocal.x);
+  const cupR = sqrt(rootLocal.x.mul(rootLocal.x).add(rootLocal.z.mul(rootLocal.z)).add(0.0001));
+  const diOctoPhase = u.time.mul(2.05).sub(cupAz.mul(3.0)).sub(cupR.mul(1.4));
+
+  const swaySide = mix(
+    sin(wavePhase).mul(swayAmt).mul(0.55),
+    sin(diOctoPhase).mul(fingerLen.mul(0.62)).mul(energy),
+    isCup,
+  );
+  const swayArch = mix(
+    cos(wavePhase.mul(0.83).add(0.7)).mul(swayAmt).mul(0.4),
+    cos(diOctoPhase).mul(fingerLen.mul(0.68)).mul(energy),
+    isCup,
+  );
   const drag = wakeDrag(u, rootLocal, rootWorld, fingerLen.mul(0.45));
 
-  // Target 1/2: crisp hugging outward comb; Target 6L: fleshy hugging matte coral folds draping smoothly over lip!
+  // Target 1/2: crisp hugging outward comb;
+  // Target 6L: Anthony Howe Di-Octo harmonic kinetic coral petals blooming & everting radially around the rim!
   const archCurl = mix(float(0.55), float(1.2), clamp(u.stiff.oneMinus(), 0.0, 1.0));
   const evalCurve = (s: any) => {
-    const outLift = mix(float(0.56), float(0.22), isCup);
-    const flowSweep = mix(float(0.82), float(0.84), isCup);
+    const cupBloomLift = float(0.34).add(sin(diOctoPhase.sub(s.mul(1.35))).mul(0.42).mul(energy));
+    const outLift = mix(float(0.56), cupBloomLift, isCup);
+    const cupSweepCurl = float(0.82).add(cos(diOctoPhase.sub(s.mul(1.25))).mul(0.48).mul(energy));
+    const flowSweep = mix(float(0.82), cupSweepCurl, isCup);
     const outDist = sin(s.mul(Math.PI * 0.65)).mul(fingerLen.mul(outLift));
     const flowDist = pow(s, mix(float(1.28), float(1.08), isCup)).mul(
       fingerLen.mul(flowSweep).mul(archCurl),
     );
-    // s^2 bend + a phase-lagged whip term so motion propagates root -> tip like soft tissue
+    // s^2 bend + a phase-lagged whip term so motion propagates root -> tip like a kinetic sculpture rib
     const bend = s.mul(s);
-    const whip = sin(wavePhase.sub(s.mul(1.4))).mul(swayAmt).mul(0.18).mul(bend).mul(s);
+    const whip = mix(
+      sin(wavePhase.sub(s.mul(1.4))).mul(swayAmt).mul(0.18),
+      sin(diOctoPhase.sub(s.mul(1.8))).mul(fingerLen.mul(0.28)).mul(energy),
+      isCup,
+    )
+      .mul(bend)
+      .mul(s);
     return rootWorld
       .add(outward.mul(outDist))
       .add(flowOrtho.mul(flowDist.add(swayArch.mul(bend))))

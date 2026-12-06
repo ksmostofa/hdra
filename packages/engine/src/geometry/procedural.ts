@@ -1288,131 +1288,51 @@ function buildSegmentedColony(
     dome.translate(centre.x, centre.y, centre.z);
     appendGeo(dome, centre, axis, 0, 1.0);
 
-    // Wide, flat, translucent cobalt-violet satin silk ribbons streaming backward in a unified flying octopus wake!
+    // Iconic deep translucent terracotta-amber pleated collar curtains hanging & undulating like an octopus skirt!
     if (collarFrill > 0.05) {
-      const ribbonsPerSeg = 2; // 12 bold flat ribbons streaming gracefully behind the flying body
-      const lenSteps = 36;
-      const wSteps = 6;
-      for (let rIdx = 0; rIdx < ribbonsPerSeg; rIdx++) {
-        const side = rIdx === 0 ? -1 : 1;
-        const laneFrac = ((i + rIdx * 0.5) / Math.max(1, count) - 0.5) * 2.0; // [-1..1] fan spread
-        const phaseSeed = (i * 0.31 + rIdx * 0.53) % 1.0;
-        const ribLen = (1.55 + 0.42 * Math.sin(i * 1.7 + rIdx * 2.4) * 0.5 + 0.2 * (1 - Math.abs(laneFrac))) * collarFrill * 0.85;
-        // True flat silk tape proportions (~0.17..0.22 wide, paper-thin 0.004 thick!)
-        const ribHalfW = 0.095 + 0.022 * ((i + rIdx) % 2);
-
-        // Root welded cleanly to the rear-lateral underside of each segment
-        const rootPt = new THREE.Vector3(
-          centre.x + radius * 0.25,
-          centre.y - radius * 0.28 + side * radius * 0.14,
-          centre.z + side * radius * 0.52,
-        );
-
-        // Unified aerodynamic flying wake streaming gracefully toward (+X, -Y) with gentle fan spread!
-        const sweepOut = new THREE.Vector3(
-          0.86,
-          -0.44 + laneFrac * 0.28,
-          side * (0.34 + 0.14 * Math.abs(laneFrac)),
-        ).normalize();
-        const refUp = new THREE.Vector3(0, 1, 0);
-        const rawSide = new THREE.Vector3().crossVectors(sweepOut, refUp).normalize();
-        const rawUp = new THREE.Vector3().crossVectors(rawSide, sweepOut).normalize();
-
-        const gridP: THREE.Vector3[][] = [];
-        const gridN: THREE.Vector3[][] = [];
-        for (let il = 0; il <= lenSteps; il++) {
-          const v = il / lenSteps; // 0 = welded root, 1 = crisp trailing ribbon tip
-          // Broad satin tape width: gently flares from root, stays wide and flat, tapers cleanly near tip
-          const widthEnv = (0.62 + 0.42 * Math.sin(Math.min(1, v * 1.45) * Math.PI * 0.5)) * (1 - 0.38 * Math.pow(v, 3.2));
-          // Graceful sweeping S-ribbon undulation & subtle 3D silk twist along the ribbon
-          const wave1 = Math.sin(v * Math.PI * 2.25 + phaseSeed * 6.28) * 0.16 * v * ribLen;
-          const wave2 = Math.cos(v * Math.PI * 1.35 + phaseSeed * 4.1) * 0.09 * v * v * ribLen;
-          const arcDroop = -0.26 * v * v * ribLen;
-          const twistAng = side * (0.32 + Math.sin(v * Math.PI * 1.8 + phaseSeed * 6.28) * 0.48) * v;
-
-          const cosT = Math.cos(twistAng);
-          const sinT = Math.sin(twistAng);
-          const localW = rawUp.clone().multiplyScalar(cosT).addScaledVector(rawSide, sinT).normalize();
-          const localN = rawSide.clone().multiplyScalar(cosT).addScaledVector(rawUp, -sinT).normalize();
-
-          const spinePt = rootPt
-            .clone()
-            .addScaledVector(sweepOut, v * ribLen)
-            .addScaledVector(rawUp, wave1 + arcDroop)
-            .addScaledVector(rawSide, wave2);
-
-          const rowP: THREE.Vector3[] = [];
-          const rowN: THREE.Vector3[] = [];
-          for (let iw = 0; iw <= wSteps; iw++) {
-            const u = iw / wSteps - 0.5; // [-0.5 .. 0.5] across broad flat ribbon width
-            const gentleCamber = (0.25 - u * u) * 0.06 * ribHalfW;
-            const p = spinePt
-              .clone()
-              .addScaledVector(localW, u * 2 * ribHalfW * widthEnv)
-              .addScaledVector(localN, gentleCamber);
-            const n = localN
-              .clone()
-              .addScaledVector(localW, -u * 0.18)
-              .normalize();
-            rowP.push(p);
-            rowN.push(n);
-          }
-          gridP.push(rowP);
-          gridN.push(rowN);
-        }
-
-        // Emit crisp double-sided paper-thin silk tape ribbon
-        const halfThick = 0.004;
-        for (let shell = 0; shell < 2; shell++) {
-          const sgn = shell === 0 ? 1 : -1;
-          for (let il = 0; il < lenSteps; il++) {
-            const v0 = il / lenSteps;
-            const v1 = (il + 1) / lenSteps;
-            const acc0 = 0.36 + v0 * 0.64;
-            const acc1 = 0.36 + v1 * 0.64;
-            for (let iw = 0; iw < wSteps; iw++) {
-              const p00 = gridP[il]![iw]!.clone().addScaledVector(gridN[il]![iw]!, halfThick * sgn);
-              const p10 = gridP[il + 1]![iw]!.clone().addScaledVector(gridN[il + 1]![iw]!, halfThick * sgn);
-              const p01 = gridP[il]![iw + 1]!.clone().addScaledVector(gridN[il]![iw + 1]!, halfThick * sgn);
-              const p11 = gridP[il + 1]![iw + 1]!.clone().addScaledVector(gridN[il + 1]![iw + 1]!, halfThick * sgn);
-              const n00 = gridN[il]![iw]!.clone().multiplyScalar(sgn);
-              const n10 = gridN[il + 1]![iw]!.clone().multiplyScalar(sgn);
-              const n01 = gridN[il]![iw + 1]!.clone().multiplyScalar(sgn);
-              const n11 = gridN[il + 1]![iw + 1]!.clone().multiplyScalar(sgn);
-
-              const tris: [THREE.Vector3, THREE.Vector3, number][] =
-                sgn > 0
-                  ? [
-                      [p00, n00, acc0],
-                      [p10, n10, acc1],
-                      [p01, n01, acc0],
-                      [p01, n01, acc0],
-                      [p10, n10, acc1],
-                      [p11, n11, acc1],
-                    ]
-                  : [
-                      [p00, n00, acc0],
-                      [p01, n01, acc0],
-                      [p10, n10, acc1],
-                      [p01, n01, acc0],
-                      [p11, n11, acc1],
-                      [p10, n10, acc1],
-                    ];
-              for (const [vp, vn, va] of tris) {
-                positions.push(vp.x, vp.y, vp.z);
-                normals.push(vn.x, vn.y, vn.z);
-                // Analytical ribbon fold shading (deep midnight-indigo troughs -> luminous cerulean-cobalt crests!)
-                const foldLit = 0.68 + 0.42 * (0.5 + 0.5 * Math.sin(((va - 0.36) / 0.64) * Math.PI * 2.25 + phaseSeed * 6.28));
-                // Encode per-ribbon phaseSeed in tint.z (0..0.24 so tuftAO stays 1.0, shader reads tint.z directly!)
-                tints.push(va, foldLit, phaseSeed * 0.24);
-                budCentres.push(rootPt.x, rootPt.y, rootPt.z);
-                // Hinge axis perpendicular to flying wake so ribbons sweep & undulate smoothly like underwater flags!
-                budAxes.push(rawSide.x, rawSide.y, rawSide.z);
-              }
-            }
-          }
-        }
+      const collar = new THREE.TorusGeometry(radius * 0.98, radius * 0.21 * collarFrill, 22, 84);
+      const pAttr = collar.attributes.position!;
+      for (let k = 0; k < pAttr.count; k++) {
+        const px = pAttr.getX(k);
+        const py = pAttr.getY(k);
+        const pz = pAttr.getZ(k);
+        const ang = Math.atan2(py, px);
+        const pleat =
+          (Math.sin(ang * 10 + i * 1.7) * 0.16 + Math.sin(ang * 20 + i) * 0.05) * collarFrill;
+        pAttr.setXYZ(k, px * (1 + pleat), py * (1 + pleat), pz * 1.65 + pleat * 1.85);
       }
+      collar.computeVertexNormals();
+      collar.rotateX(Math.PI * 0.5);
+      collar.translate(centre.x, centre.y - radius * 0.62, centre.z);
+
+      const nonIdx = collar.index ? collar.toNonIndexed() : collar;
+      const npAttr = nonIdx.attributes.position!;
+      const nnAttr = nonIdx.attributes.normal!;
+      const rootY = centre.y - radius * 0.24;
+      const skirtDepth = Math.max(0.25, radius * 1.15 * collarFrill);
+      for (let k = 0; k < npAttr.count; k++) {
+        const vx = npAttr.getX(k);
+        const vy = npAttr.getY(k);
+        const vz = npAttr.getZ(k);
+        const nx = nnAttr.getX(k);
+        const ny = nnAttr.getY(k);
+        const nz = nnAttr.getZ(k);
+        // Normalized vertical drape [0 at welded top collar -> 1 at flowing pleated bottom skirt hem!]
+        const vDrape = Math.min(1, Math.max(0, (rootY - vy) / skirtDepth));
+        const acc = 0.36 + vDrape * 0.64;
+        const azAngle = Math.atan2(vz - centre.z, vx - centre.x);
+        const phaseSeed = (((azAngle / (Math.PI * 2)) + 1) % 1) * 0.24;
+        // Local tangential hinge axis around each collar lobe so octopus propulsion flares & sweeps the skirt organically!
+        const hx = -Math.sin(azAngle);
+        const hz = Math.cos(azAngle);
+        positions.push(vx, vy, vz);
+        normals.push(nx, ny, nz);
+        tints.push(acc, 0.96, phaseSeed);
+        budCentres.push(centre.x, rootY, centre.z);
+        budAxes.push(hx, 0, hz);
+      }
+      if (nonIdx !== collar) nonIdx.dispose();
+      collar.dispose();
     }
 
     if (anatomy.parapodiaCount > 0) {
