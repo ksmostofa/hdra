@@ -693,7 +693,7 @@ export class HydraEngine {
     this.scaleMesh = swapMesh(
       this.scaleMesh,
       buffers.scales.count > 0
-        ? buildInstancedGeometry(createSheetTemplate(4, 5), buffers.scales)
+        ? buildInstancedGeometry(createSheetTemplate(10, 12), buffers.scales)
         : null,
       this.scaleMat,
       enableShadows,
@@ -702,7 +702,7 @@ export class HydraEngine {
     this.ocelliMesh = swapMesh(
       this.ocelliMesh,
       buffers.ocelli.count > 0
-        ? buildInstancedGeometry(createCylTemplate(18, 10), buffers.ocelli)
+        ? buildInstancedGeometry(createCylTemplate(32, 20), buffers.ocelli)
         : null,
       this.ocelliMat,
       enableShadows,

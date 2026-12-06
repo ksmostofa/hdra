@@ -143,14 +143,33 @@ function createBodyMotion(u: HydraUniforms, worldPos: any) {
     .mul(axisMask(1));
 
   // Extra sinuous ribbon swim undulation when archetype is nudibranch_ribbon (1) or segmented (3)
-  const isSwimming = smoothstep(0.5, 1.0, clamp(abs(u.archetypeIndex.sub(1.0)).oneMinus(), 0.0, 1.0))
-    .add(smoothstep(0.5, 1.0, clamp(abs(u.archetypeIndex.sub(3.0)).oneMinus(), 0.0, 1.0)))
-    .clamp(0.0, 1.0);
-  const swimWave = sin(worldPos.x.mul(2.8).sub(u.time.mul(1.8)))
+  const isNudibranchSwim = smoothstep(
+    0.5,
+    1.0,
+    clamp(abs(u.archetypeIndex.sub(1.0)).oneMinus(), 0.0, 1.0),
+  );
+  const isSegmentedSwim = smoothstep(
+    0.5,
+    1.0,
+    clamp(abs(u.archetypeIndex.sub(3.0)).oneMinus(), 0.0, 1.0),
+  );
+
+  // Segmented caterpillar gentle travelling undulation (unchanged)
+  const segWave = sin(worldPos.x.mul(2.8).sub(u.time.mul(1.8)))
     .mul(0.065)
     .mul(u.ribbonSwim)
-    .mul(isSwimming);
-  const swimOffset = vec3(0.0, swimWave, swimWave.mul(0.55));
+    .mul(isSegmentedSwim);
+
+  // Nudibranch Rajiform / Spanish-dancer spine glide (head-to-tail travelling wave shared by spine + cilia/beads!)
+  const nudiPhase = budCentreWorld.x.mul(2.45).sub(u.time.mul(2.15));
+  const nudiHeave = sin(nudiPhase).mul(0.088).mul(u.ribbonSwim).mul(isNudibranchSwim);
+  const nudiSway = cos(nudiPhase.mul(0.85)).mul(0.046).mul(u.ribbonSwim).mul(isNudibranchSwim);
+
+  const swimOffset = vec3(
+    float(0.0),
+    segWave.add(nudiHeave),
+    segWave.mul(0.55).add(nudiSway),
+  );
 
   return {
     point(p: any) {
@@ -363,67 +382,155 @@ export function createBodyMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
   const shut = tuftAO(u, tintAttr.z);
   const tone = computePigmentTone(u, positionGeometry, attribute('budCentre', 'vec3'));
 
-  // Nudibranch ribbon (archetypeIndex == 1) supports 3-stop biological mantle pigmentation:
-  // dorsal bodyColor (0.0) -> glossy iridescent secondaryAccentColor crest (0.48) -> creamy accentColor skirt (1.0)
+  // Nudibranch ribbon (archetypeIndex == 1) supports 4-stop biological mantle pigmentation;
+  // Segmented colony (archetypeIndex == 3) supports silky gradient flying octopus-ribbons (tEdge > 0.34)!
   const isNudibranch = smoothstep(
     0.5,
     1.0,
     clamp(abs(u.archetypeIndex.sub(1.0)).oneMinus(), 0.0, 1.0),
   );
+  const isSegmented = smoothstep(
+    0.5,
+    1.0,
+    clamp(abs(u.archetypeIndex.sub(3.0)).oneMinus(), 0.0, 1.0),
+  );
   const tEdge = clamp(tintAttr.x, 0.0, 1.0);
-  const crestBand = smoothstep(0.14, 0.45, tEdge).mul(smoothstep(0.52, 0.82, tEdge).oneMinus());
-  const skirtBand = smoothstep(0.48, 0.84, tEdge);
+  const crestBand = smoothstep(0.16, 0.34, tEdge).mul(smoothstep(0.50, 0.62, tEdge).oneMinus());
+  const skirtBand = smoothstep(0.50, 0.72, tEdge);
+  const hemBand = smoothstep(0.84, 1.0, tEdge);
 
+  const hemTint = mix(u.secondaryAccentColor, vec3(1.0, 0.68, 0.84), float(0.45));
+  const skirtColor = mix(u.accentColor, hemTint, hemBand.mul(0.55));
   const nudiBase = mix(
     mix(u.bodyColor, u.secondaryAccentColor, crestBand),
-    u.accentColor,
+    skirtColor,
     skirtBand,
   ).mul(tintAttr.y);
-  const standardBase = baseAlbedoFromTint(u, tintAttr.xy);
-  const albedo = mix(standardBase, nudiBase, isNudibranch).mul(tone).mul(shut);
 
-  // Glossy metallic-sheen inner ruffle crest on nudibranch; velvety matte core everywhere else
-  const crestIrid = isNudibranch.mul(crestBand).mul(u.iridescence).mul(1.35);
+  // Segmented flying satin silk ribbons: rich deep royal-cobalt -> translucent indigo-violet satin (ZERO white washout!)
+  const segRibT = smoothstep(0.35, 1.0, tEdge);
+  const deepIndigo = u.secondaryAccentColor.mul(0.52);
+  const brightCobalt = mix(u.secondaryAccentColor, vec3(0.28, 0.42, 0.92), float(0.45));
+  const segRibColor = mix(deepIndigo, brightCobalt, smoothstep(0.05, 0.88, segRibT));
+  const standardBase = mix(
+    baseAlbedoFromTint(u, tintAttr.xy),
+    mix(u.bodyColor, segRibColor, smoothstep(0.32, 0.42, tEdge)).mul(tintAttr.y),
+    isSegmented,
+  );
+  // On segmented ribbons, avoid warm/yellow pigment patch tinting so royal cobalt-violet stays pure & rich!
+  const segRibMask = isSegmented.mul(smoothstep(0.32, 0.44, tEdge));
+  const effectiveTone = mix(tone, vec3(1.0), segRibMask.mul(0.85));
+  const albedo = mix(standardBase, nudiBase, isNudibranch).mul(effectiveTone).mul(shut);
+
+  // Glossy liquid metallic-sheen inner ruffle crest + pearlescent translucent outer hem on nudibranch;
+  // rich translucent satin silk sheen on metameric flying ribbons (deep sapphire troughs + luminous cobalt highlights!)
+  const crestIrid = max(
+    isNudibranch.mul(max(crestBand.mul(1.15), hemBand.mul(0.75))).mul(u.iridescence),
+    segRibMask.mul(0.46),
+  );
   const bodyRough = mix(
-    u.beadRoughness,
-    mix(u.accentRoughness, float(0.14), crestBand),
-    isNudibranch.mul(smoothstep(0.12, 0.45, tEdge)),
+    mix(u.beadRoughness, float(0.28), segRibMask),
+    mix(mix(u.accentRoughness, float(0.24), hemBand), float(0.14), crestBand),
+    isNudibranch.mul(smoothstep(0.14, 0.36, tEdge)),
   );
   const bodyCoat = mix(
-    u.beadClearcoat,
-    mix(u.accentClearcoat, float(0.92), crestBand),
-    isNudibranch.mul(smoothstep(0.12, 0.45, tEdge)),
+    mix(u.beadClearcoat, float(0.44), segRibMask),
+    mix(mix(u.accentClearcoat, float(0.42), hemBand), float(0.82), crestBand),
+    isNudibranch.mul(smoothstep(0.14, 0.36, tEdge)),
   );
   const bodyCoatRough = mix(
-    u.beadClearcoatRoughness,
-    mix(u.accentClearcoatRoughness, float(0.16), crestBand),
-    isNudibranch.mul(smoothstep(0.12, 0.45, tEdge)),
+    mix(u.beadClearcoatRoughness, float(0.28), segRibMask),
+    mix(mix(u.accentClearcoatRoughness, float(0.24), hemBand), float(0.14), crestBand),
+    isNudibranch.mul(smoothstep(0.14, 0.36, tEdge)),
   );
 
-  // AO: Theo uses `shut * 0.5` on colonies (deep dark inner core), while nudibranch/coral bodies keep full lit mantle
-  const bodyAO = mix(shut.mul(0.5), shut.mul(0.75).add(0.25).clamp(0.0, 1.0), isNudibranch);
+  // AO: Theo uses `shut * 0.5` on colonies (deep dark inner core);
+  // nudibranch uses full analytical pleat crevice AO; segmented ribbons grade from deep indigo root to luminous satin tip
+  const nudiAO = mix(u.shadeFloor, float(1.0), shut).clamp(0.0, 1.0);
+  const segRibAO = mix(float(0.32), float(0.92), smoothstep(0.0, 0.52, segRibT));
+  const bodyAO = mix(
+    mix(shut.mul(0.5), segRibAO, segRibMask),
+    nudiAO,
+    isNudibranch,
+  );
+
+  // Thin backlit SSS on outer ruffled skirt; controlled translucent silk glow on metameric ribbons (never clips white!)
+  const nudiThickness = mix(float(0.28), float(1.15), smoothstep(0.52, 0.98, tEdge));
+  const segThickness = mix(float(0.28), float(0.58), segRibT);
 
   const mat = buildBioOpticalMaterial(
     u,
     albedo,
     tintAttr.x,
     bodyAO,
-    mix(float(0.4), float(0.72), isNudibranch),
+    mix(mix(float(0.4), segThickness, isSegmented), nudiThickness, isNudibranch),
     float(0.0),
-    tone,
+    effectiveTone,
     {
       roughness: bodyRough,
       clearcoat: bodyCoat,
       clearcoatRoughness: bodyCoatRough,
       iridescence: crestIrid,
+      sheenBoost: segRibMask.mul(0.55),
       matteShell: true,
     },
   );
+  // Subtle liquid metallic luster on the iridescent violet-emerald inner ruffle crest
+  mat.metalnessNode = isNudibranch.mul(crestBand).mul(0.42);
 
   const worldPos = u.bodyMatrix.mul(vec4(positionGeometry, 1.0)).xyz;
-  const motion = createBodyMotion(u, worldPos);
-  mat.positionNode = motion.point(worldPos);
-  const worldNorm = motion.direction(u.bodyMatrix.mul(vec4(normalGeometry, 0.0)).xyz).toVarying();
+  const budCentreWorld = u.bodyMatrix.mul(vec4(attribute('budCentre', 'vec3'), 1.0)).xyz;
+  const budAxisWorld = normalize(
+    u.bodyMatrix.mul(vec4(attribute('budAxis', 'vec3'), 0.0)).xyz.add(vec3(1e-5, 0.0, 0.0)),
+  );
+
+  // 1) True Rajiform / Stingray-to-Spanish-Dancer bilateral travelling wave undulation on nudibranch wings:
+  const wingFlex = smoothstep(0.18, 0.96, tEdge);
+  const wingPhase = budCentreWorld.x
+    .mul(3.15)
+    .sub(u.time.mul(2.35))
+    .sub(wingFlex.mul(1.15));
+  const rajiformWave = sin(wingPhase)
+    .mul(0.42)
+    .add(sin(wingPhase.mul(2.0).add(0.45)).mul(0.065).mul(wingFlex));
+  const nudiFlapAngle = rajiformWave
+    .mul(pow(wingFlex, 1.15))
+    .mul(u.ribbonSwim)
+    .mul(isNudibranch);
+
+  // 2) Octopus / Jellyfish flying satin silk ribbon wake on metameric segmented_colony:
+  // Travelling underwater current wave streaming from root to trailing tip + gentle sweeping propulsion stroke!
+  const ribSeed = tintAttr.z.mul(26.18); // [0..2*PI] per-ribbon organic stagger
+  const strokePhase = u.time.mul(2.05).sub(segRibT.mul(3.6)).add(ribSeed.mul(0.45));
+  const octopusSweep = sin(strokePhase)
+    .mul(0.36)
+    .add(sin(strokePhase.mul(1.85).add(ribSeed)).mul(0.16).mul(segRibT));
+  const segFlapAngle = octopusSweep
+    .mul(pow(segRibT, 1.2))
+    .mul(u.ribbonSwim)
+    .mul(isSegmented);
+
+  const totalFlapAngle = nudiFlapAngle.add(segFlapAngle);
+
+  // Delicate trailing silk flag-wave ripple perpendicular to ribbon width
+  const tipFlutter = cos(strokePhase.mul(1.35).add(ribSeed))
+    .mul(0.11)
+    .mul(segRibT.mul(segRibT))
+    .mul(u.ribbonSwim)
+    .mul(isSegmented);
+
+  const undulatedPos = budCentreWorld
+    .add(rotateAroundAxis(worldPos.sub(budCentreWorld), budAxisWorld, totalFlapAngle))
+    .add(budAxisWorld.mul(tipFlutter));
+  const undulatedNorm = rotateAroundAxis(
+    u.bodyMatrix.mul(vec4(normalGeometry, 0.0)).xyz,
+    budAxisWorld,
+    totalFlapAngle,
+  );
+
+  const motion = createBodyMotion(u, undulatedPos);
+  mat.positionNode = motion.point(undulatedPos);
+  const worldNorm = motion.direction(undulatedNorm).toVarying();
   mat.normalNode = transformNormalToView(worldNorm);
   mat.clearcoatNormalNode = transformNormalToView(worldNorm);
   return mat;
@@ -783,43 +890,61 @@ export function createScaleMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
 
   const scaleLen = f.length.mul(u.scaleSize).mul(unfurlFactor(u, f.personality));
 
-  // Rounded nacreous teardrop scale profile with crisp overlapping dome
-  const widthProfile = sin(clamp(vCoord, 0.0, 1.0).mul(Math.PI * 0.92)).mul(0.68);
-  const breathe = sin(u.time.mul(0.9).add(f.personality.mul(6.28))).mul(0.02);
-  const curl = pow(vCoord, 1.75).mul(u.scaleCurl.add(breathe)).mul(scaleLen);
+  // Apis dorsata honeybee shimmering wave: a crisp localized travelling ripple sweeps across the scales,
+  // snapping each scale cleanly upward as the wave front passes then settling smoothly back flush!
+  const waveCoord = f.rootStill.y.mul(0.55).add(f.rootStill.x.mul(0.32)).add(f.rootStill.z.mul(0.18));
+  const waveCycle = fract(u.time.mul(u.waveSpeed.mul(1.85).add(0.28)).sub(waveCoord.mul(0.52)));
+  const waveDelta = waveCycle.sub(0.45);
+  const beeShimmer = exp(waveDelta.mul(waveDelta).mul(-72.0)).mul(0.68);
+  const afterRipple = sin(waveDelta.mul(22.0)).mul(exp(waveDelta.mul(waveDelta).mul(-24.0))).mul(0.08);
+  const liftWave = beeShimmer.add(afterRipple).mul(mix(float(0.35), float(1.35), u.macroMotionEnergy));
+
+  // Sculpted fluted nacreous pangolin petal profile lifting proudly above the velvety moss under-coat!
+  const widthProfile = pow(sin(clamp(vCoord, 0.0, 1.0).mul(Math.PI * 0.94)), 0.72).mul(0.76);
+  const curl = pow(vCoord, 1.35).mul(u.scaleCurl.add(liftWave)).mul(scaleLen);
 
   // Coherent downward shingling tangent projected onto the local surface plane
   const flowRef = select(abs(f.outward.y).lessThan(0.92), vec3(0.0, -1.0, 0.0), vec3(1.0, 0.0, 0.0));
   const rawDown: any = flowRef.sub(f.outward.mul(dot(flowRef, f.outward)));
   const downDir: any = normalize(rawDown);
-  const shingleDir: any = normalize(downDir.mul(0.88).add(f.outward.mul(0.38)));
+  const shingleDir: any = normalize(downDir.mul(0.84).add(f.outward.mul(0.54)));
   const sideDir: any = normalize(cross(f.outward, shingleDir));
   const liftDir: any = normalize(cross(shingleDir, sideDir));
 
-  // Subtle pillowy convex dome across scale width + length
-  const dome = float(0.25).sub(uCoord.mul(uCoord)).mul(0.32).mul(scaleLen);
+  // Sculpted central keel ridge + delicate organic fluting tapering cleanly to smooth outer edge!
+  const edgeSmooth = sin(clamp(vCoord, 0.0, 1.0).mul(Math.PI));
+  const dome = float(0.25).sub(uCoord.mul(uCoord)).mul(0.46).mul(scaleLen);
+  const keel = exp(uCoord.mul(uCoord).mul(-16.0)).mul(0.085).mul(scaleLen).mul(edgeSmooth);
+  const flute = cos(uCoord.mul(Math.PI * 5.0)).mul(0.015).mul(scaleLen).mul(edgeSmooth);
   const pos = f.rootNow
+    .add(f.outward.mul(0.03))
     .add(shingleDir.mul(vCoord.mul(scaleLen)))
     .add(sideDir.mul(uCoord.mul(widthProfile).mul(scaleLen).mul(2.0)))
-    .add(liftDir.mul(curl.add(dome)));
+    .add(liftDir.mul(curl.add(dome).add(keel).add(flute)));
 
+  const fluteSlope = sin(uCoord.mul(Math.PI * 5.0)).mul(0.18).mul(edgeSmooth);
   const surfNorm = normalize(
-    liftDir.add(sideDir.mul(uCoord.mul(0.55))).sub(shingleDir.mul(vCoord.mul(u.scaleCurl).mul(0.6))),
+    liftDir
+      .add(sideDir.mul(uCoord.mul(0.78).add(fluteSlope)))
+      .sub(shingleDir.mul(vCoord.mul(u.scaleCurl).mul(0.55))),
   );
 
   const vVary = vCoord.toVarying();
-  const scaleAO = mix(u.shadeFloor.mul(1.1), float(1.0), smoothstep(0.0, 0.65, vVary));
-  const albedo = baseAlbedoFromTint(u, tintAttr.xy).mul(tone);
+  const uVary = uCoord.toVarying();
+  const scaleAO = mix(u.shadeFloor.mul(0.85), float(1.0), smoothstep(0.0, 0.58, vVary));
+  const rimWarm = smoothstep(0.68, 1.0, vVary).mul(0.32);
+  const keelHighlight = exp(uVary.mul(uVary).mul(-14.0)).mul(0.08).add(1.0);
+  const albedo = mix(u.bodyColor, u.secondaryAccentColor, rimWarm).mul(tintAttr.y).mul(tone).mul(keelHighlight);
 
   const mat = buildBioOpticalMaterial(
     u,
     albedo,
-    tintAttr.x,
+    float(0.0),
     scaleAO,
-    mix(float(0.3), float(0.85), vVary),
-    float(0.15),
+    mix(float(0.28), float(0.95), vVary),
+    smoothstep(0.75, 1.0, vVary).mul(0.25),
     tone,
-    { sheenBoost: float(0.35) },
+    { sheenBoost: float(0.42), iridescence: u.iridescence.mul(vVary.mul(0.85).add(0.15)) },
   );
   mat.side = THREE.DoubleSide;
   mat.positionNode = pos;
@@ -851,50 +976,63 @@ export function createOcelliMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
   const pearlCenter = f.rootNow.add(f.outward.mul(radius.mul(0.72).add(0.015)));
   const pearlPos = pearlCenter.add(pearlNorm.mul(radius));
 
-  // Concave iridescent saucer-cup profile (Florian Plate 10 oil-slick ocelli):
-  // Elevated cleanly above the matte charcoal bead carpet with raised glossy rim & recessed dimple
-  const cupT = positionGeometry.y; // 0=base, 0.52=raised outer lip, 1.0=recessed center pit
-  const lipBand = smoothstep(0.3, 0.58, cupT).mul(smoothstep(0.62, 0.92, cupT).oneMinus());
-  const cupRadial = mix(
-    sin(clamp(cupT.mul(1.45), 0.0, 1.0).mul(Math.PI * 0.5)).mul(1.25),
-    float(0.0),
-    smoothstep(0.55, 1.0, cupT),
-  );
-  const cupBaseLift = radius.mul(0.25).add(0.036);
-  const cupHeight = mix(
-    cupT.mul(0.58),
-    float(0.16),
-    smoothstep(0.58, 1.0, cupT),
-  ).add(lipBand.mul(0.18));
+  // Sculpted plush button-rimmed abalone-obsidian ocelli (Florian Plate 10):
+  // Wide seated base tucked snugly into basalt beads -> plump rolled torus lip -> smooth shallow concave dimple!
+  const cupT = positionGeometry.y; // 0=wide seated base, 0.45=plump rolled torus lip, 1.0=smooth concave center
+  const outerU = clamp(cupT.div(0.46), 0.0, 1.0); // [0..1] along outer plush wall up to lip
+  const bowlU = clamp(cupT.sub(0.46).div(0.54), 0.0, 1.0); // [0..1] from rolled lip into center pit
+  const lipBand = smoothstep(0.28, 0.48, cupT).mul(smoothstep(0.54, 0.76, cupT).oneMinus());
+
+  // Start WIDE (0.76*r) tucked directly into the bead bed -> swell to 1.05*r at rolled rim -> smoothly close to 0 at pit center
+  const outerRad = mix(float(0.76), float(1.06), sin(outerU.mul(Math.PI * 0.5)));
+  const bowlRad = float(1.06).mul(cos(bowlU.mul(Math.PI * 0.5)));
+  const cupRadial = mix(outerRad, bowlRad, smoothstep(0.44, 0.50, cupT));
+
+  const cupBaseLift = float(0.014);
+  // Thick fleshy cushion height rising smoothly from base -> rounded lip -> shallow smooth concave saucer dimple (zero funnel!)
+  const rimH = sin(outerU.mul(Math.PI * 0.5)).mul(0.42);
+  const bowlH = float(0.22).add(float(0.20).mul(cos(bowlU.mul(Math.PI * 0.5)).pow(1.4)));
+  const cupHeight = mix(rimH, bowlH, smoothstep(0.44, 0.52, cupT)).add(lipBand.mul(0.06));
   const cupPos = f.rootNow
     .add(f.outward.mul(cupBaseLift))
     .add(ring.mul(cupRadial.mul(radius)))
     .add(f.outward.mul(cupHeight.mul(radius)));
-  const cupNorm = normalize(
-    mix(
-      normalize(ring.mul(0.82).add(f.outward.mul(0.58))),
-      normalize(f.outward.sub(ring.mul(0.62))),
-      smoothstep(0.48, 0.86, cupT),
-    ),
-  );
+  // Smooth C1-continuous normals: plump rounded outer torus wall -> upward rolled lip -> soft concave dish -> +outward at center pole!
+  const outerNorm = normalize(ring.mul(cos(outerU.mul(Math.PI * 0.48))).add(f.outward.mul(sin(outerU.mul(Math.PI * 0.48)))));
+  const pitTilt = sin(bowlU.mul(Math.PI)).mul(0.42); // Strictly 0 at lip and strictly 0 at center pole!
+  const pitNorm = normalize(f.outward.sub(ring.mul(pitTilt)));
+  const cupNorm = normalize(mix(outerNorm, pitNorm, smoothstep(0.42, 0.56, cupT)));
 
   const finalPos = mix(pearlPos, cupPos, isCup);
   const finalNorm = normalize(mix(pearlNorm, cupNorm, isCup));
 
   const cupVary = positionGeometry.y.toVarying();
-  const lipHighlight = smoothstep(0.26, 0.6, cupVary).mul(smoothstep(0.68, 0.95, cupVary).oneMinus());
+  const lipHighlight = smoothstep(0.24, 0.50, cupVary).mul(smoothstep(0.58, 0.86, cupVary).oneMinus());
+  const pitDepth = smoothstep(0.60, 0.98, cupVary);
 
-  // Clean alabaster cream pearls (never muddied by dark body rootTone!)
-  // vs metallic pearlescent violet-silver oil-slick saucer rims!
-  const pearlAlbedo = u.accentColor.mul(tintAttr.y);
-  const cupAlbedo = mix(u.accentColor, u.secondaryAccentColor, lipHighlight.mul(0.75).add(0.15));
+  // Organic nacre variation on crevice pearls (warm ivory / cool silver-pearl / subtle glacier-pearl)
+  const pearlHue = fract(f.personality.mul(37.13));
+  const nacreTint = mix(
+    vec3(1.02, 0.98, 0.93),
+    mix(vec3(0.86, 0.92, 1.04), vec3(0.93, 0.99, 0.96), smoothstep(0.5, 1.0, pearlHue)),
+    smoothstep(0.15, 0.85, pearlHue),
+  );
+  const pearlAlbedo = u.accentColor.mul(nacreTint).mul(tintAttr.y);
+
+  // Deep volcanic abalone-obsidian saucers: rich dark basalt-indigo with velvety pitch-dark pit
+  const cupRimTint = mix(u.accentColor, u.secondaryAccentColor, float(0.22));
+  const cupAlbedo = mix(
+    mix(u.accentColor.mul(0.55), cupRimTint.mul(0.72), lipHighlight),
+    u.rootTone.mul(0.32),
+    pitDepth.mul(0.92),
+  ).mul(tintAttr.y);
   const albedo = mix(pearlAlbedo, cupAlbedo, isCup);
 
   const cVary = c.toVarying();
   const ocelliAO = mix(
-    mix(float(0.48), float(1.0), smoothstep(-0.35, 0.45, cVary)),
-    mix(float(0.45), float(1.0), smoothstep(0.0, 0.52, cupVary)).mul(
-      mix(float(1.0), float(0.35), smoothstep(0.72, 1.0, cupVary)),
+    mix(float(0.18), float(1.0), smoothstep(-0.25, 0.55, cVary)),
+    mix(float(0.28), float(1.0), smoothstep(0.0, 0.44, cupVary)).mul(
+      mix(float(1.0), float(0.14), smoothstep(0.62, 0.98, cupVary)),
     ),
     isCup,
   );
@@ -904,20 +1042,25 @@ export function createOcelliMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
     albedo,
     float(1.0),
     ocelliAO,
-    mix(float(0.45), float(0.85), isCup),
-    isCup,
+    mix(float(0.32), float(0.45), isCup),
+    isCup.mul(lipHighlight),
     vec3(1.0),
     {
-      roughness: mix(u.accentRoughness, float(0.08), isCup),
-      clearcoat: mix(u.accentClearcoat, float(1.0), isCup),
-      clearcoatRoughness: mix(u.accentClearcoatRoughness, float(0.04), isCup),
-      iridescence: mix(float(0.05), float(1.0), isCup),
-      sheenBoost: mix(float(0.4), float(0.0), isCup),
+      roughness: mix(u.accentRoughness, mix(float(0.12), float(0.32), pitDepth), isCup),
+      clearcoat: mix(u.accentClearcoat, float(0.92), isCup),
+      clearcoatRoughness: mix(u.accentClearcoatRoughness, float(0.09), isCup),
+      iridescence: mix(float(0.12), float(1.0), isCup),
+      sheenBoost: mix(float(0.35), float(0.0), isCup),
       matteShell: true,
     },
   );
-  // Subtle metallic specular sheen on oil-slick cups so thin-film rainbow interference pops brilliantly
-  mat.metalnessNode = isCup.mul(lipHighlight.mul(0.55).add(0.18));
+  // Per-ocellus thin-film thickness variation gives authentic abalone emerald / violet / copper rainbow diversity!
+  const cupFilmThickness = u.iridescenceThickness.mul(
+    mix(float(0.68), float(1.42), fract(f.personality.mul(53.7))),
+  );
+  mat.iridescenceThicknessNode = mix(u.iridescenceThickness, cupFilmThickness, isCup);
+  // Controlled metallic abalone sheen (never clips white!)
+  mat.metalnessNode = isCup.mul(mix(float(0.68), float(0.18), pitDepth));
 
   mat.positionNode = finalPos;
   const vN = finalNorm.toVarying();

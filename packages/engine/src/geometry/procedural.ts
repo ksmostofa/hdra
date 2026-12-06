@@ -542,25 +542,25 @@ function buildNudibranchRibbon(
   _rng: SeededRng,
 ): { body: BodyMeshBuffers; sampler: SurfaceSampler } {
   const { anatomy } = genome;
-  const uSteps = 340; // High Nyquist-safe resolution for tight silky accordion pleats (zero sawtooth!)
-  const tubeRadSegs = 24;
-  const skirtVSteps = 14;
-  const crestVSteps = 10;
+  const uSteps = 500; // Ultra-smooth Nyquist-safe resolution for 3-octave silky hyperbolic pleats
+  const tubeRadSegs = 28;
+  const skirtVSteps = 20;
+  const crestVSteps = 14;
 
   const spineLen = anatomy.spineLength;
   const undul = anatomy.spineUndulation;
   const freq = anatomy.spineFrequency;
   const halfW = anatomy.ribbonWidth;
   const ruffleDepth = anatomy.mantleRuffleDepth;
-  const ruffleFreq = Math.max(10.5, Math.min(16.0, anatomy.mantleRuffleFrequency * 1.9));
+  const ruffleFreq = Math.max(11.0, Math.min(17.0, anatomy.mantleRuffleFrequency * 1.85));
 
   // Graceful S-curve marine swimming spine (Florian Plate 03 composition)
   const evalSpine = (t: number, outPos: THREE.Vector3) => {
     const s = (t - 0.5) * spineLen;
     const phase = (t - 0.5) * Math.PI * 1.9 * freq;
     const x = s * 0.74 + Math.sin(phase * 0.85) * 0.34 * undul;
-    const y = Math.sin(phase * 1.0) * 0.44 * undul;
-    const z = Math.cos(phase * 0.85) * 0.34 * undul - 0.12 * undul;
+    const y = Math.sin(phase * 1.0) * 0.42 * undul;
+    const z = Math.cos(phase * 0.85) * 0.32 * undul - 0.1 * undul;
     outPos.set(x, y, z);
   };
 
@@ -598,16 +598,26 @@ function buildNudibranchRibbon(
       spineUps.push(up);
     }
 
-    // Plump cylindrical slug body closing smoothly to watertight rounded hemisphere caps at u=0 and u=1
-    const capS = Math.sin(u * Math.PI);
-    const endCap = capS <= 0 ? 0 : Math.pow(capS, 0.34);
-    spineRadii.push(0.26 * endCap);
+    // Smooth plump rounded hemisphere end-caps (zero pinched cone tips!)
+    const capZone = 0.095;
+    let endCap = 1.0;
+    if (u < capZone) {
+      const k = 1 - u / capZone;
+      endCap = Math.sqrt(Math.max(0.015, 1 - k * k));
+    } else if (u > 1 - capZone) {
+      const k = (u - (1 - capZone)) / capZone;
+      endCap = Math.sqrt(Math.max(0.015, 1 - k * k));
+    }
+    const bodyTaper = 0.86 + 0.14 * Math.sin(u * Math.PI);
+    spineRadii.push(0.265 * endCap * bodyTaper);
   }
 
-  // Helper to build a smooth thickened hyperbolic ribbon grid
+  // Helper to build a smooth thickened hyperbolic ribbon grid with analytical crevice AO
   interface RibbonGrid {
     pos: THREE.Vector3[][];
     norm: THREE.Vector3[][];
+    crevice: number[][];
+    sideSign: -1 | 1;
     vSteps: number;
     accentBase: number;
     accentTip: number;
@@ -627,8 +637,10 @@ function buildNudibranchRibbon(
     accentTip: number,
     thickRoot: number,
     thickTip: number,
+    isCrest: boolean,
   ): RibbonGrid => {
     const pos: THREE.Vector3[][] = [];
+    const crevice: number[][] = [];
     for (let iu = 0; iu <= uSteps; iu++) {
       const u = iu / uSteps;
       const spine = spinePts[iu]!;
@@ -636,41 +648,66 @@ function buildNudibranchRibbon(
       const up = spineUps[iu]!;
       const bodyR = spineRadii[iu]!;
 
-      // Ribbons run cleanly along the main body & taper out before the furry curved tail tip (u > 0.84)
-      const headFade = Math.min(1, Math.max(0, (u - 0.04) / 0.12));
-      const tailFade = Math.min(1, Math.max(0, (0.86 - u) / 0.16));
+      // Ribbons run cleanly along the main body & taper smoothly before rounded plush head/tail domes
+      const headFade = Math.min(1, Math.max(0, (u - 0.06) / 0.12));
+      const tailFade = Math.min(1, Math.max(0, (0.86 - u) / 0.15));
       const env = headFade * headFade * (3 - 2 * headFade) * (tailFade * tailFade * (3 - 2 * tailFade));
 
       const row: THREE.Vector3[] = [];
+      const rowCrev: number[] = [];
       for (let iv = 0; iv <= vSteps; iv++) {
         const v = iv / vSteps; // [0..1] root to outer ruffled margin
         const hyp = (Math.sinh(v * 2.15) / Math.sinh(2.15)) * ruffleDepth * env;
 
-        // Smooth 2-octave Nyquist-safe hyperbolic buckling (tight accordion pleats, zero jagged edges!)
-        const th1 = u * Math.PI * 2 * baseFreq + phaseShift + sideSign * 1.1;
-        const th2 = u * Math.PI * 2 * (baseFreq * 1.85) + phaseShift * 1.7 + sideSign * 2.3;
+        // Smooth non-self-intersecting hyperbolic pleats (gentle radial flare, lush out-of-plane waves!)
+        const th1 = u * Math.PI * 2 * baseFreq + phaseShift + sideSign * 0.55;
+        const th2 = u * Math.PI * 2 * (baseFreq * 1.88) + phaseShift * 1.65 + sideSign * 1.75;
+        const th3 = u * Math.PI * 2 * (baseFreq * 2.95) + phaseShift * 2.4 + sideSign * 2.6;
+        const vein = Math.sin(u * Math.PI * 2 * (baseFreq * 4.2) + phaseShift) * 0.005 * v * env;
+
+        const w1 = Math.sin(th1);
+        const w2 = Math.sin(th2);
+        const w3 = Math.sin(th3);
+
         const buckUp =
-          (Math.sin(th1) * 0.21 * Math.pow(v, 1.05) +
-            Math.sin(th2) * 0.068 * Math.pow(v, 1.65)) *
-          ampScale;
+          (w1 * 0.135 * Math.pow(v, 1.05) +
+            w2 * 0.055 * Math.pow(v, 1.55) +
+            w3 * (isCrest ? 0.012 : 0.024) * Math.pow(v, 2.25)) *
+            ampScale +
+          vein;
+        // Keep radial buckLat subtle (<= 22% of buckUp) so pleats NEVER self-fold or form V-kinks!
         const buckLat =
-          (Math.cos(th1) * 0.11 * Math.pow(v, 1.1) +
-            Math.cos(th2) * 0.036 * Math.pow(v, 1.7)) *
+          (Math.cos(th1) * 0.026 * Math.pow(v, 1.15) +
+            Math.cos(th2) * 0.011 * Math.pow(v, 1.65)) *
           ampScale;
 
-        const outDist = bodyR * 0.78 + v * halfW * widthScale * env + buckLat * hyp;
-        const upDist =
-          bodyR * liftOffset +
-          Math.sin(v * Math.PI * 0.75) * 0.06 * env +
-          buckUp * hyp;
+        // Clean geometric separation: inner crest arches UPWARD above the dorsal shoulder;
+        // outer skirt sweeps gently OUTWARD & slightly downward -> ZERO intersection!
+        const archLift = isCrest
+          ? Math.sin(v * Math.PI * 0.65) * 0.165 * env + v * 0.075 * env
+          : -v * v * 0.095 * env + Math.sin(v * Math.PI) * 0.025 * env;
+
+        const outDist =
+          bodyR * (isCrest ? 0.68 : 0.84) + v * halfW * widthScale * env + buckLat * hyp;
+        const upDist = bodyR * liftOffset + archLift + buckUp * hyp;
 
         const p = new THREE.Vector3()
           .copy(spine)
           .addScaledVector(side, sideSign * outDist)
           .addScaledVector(up, upDist);
         row.push(p);
+
+        // Analytical crevice AO stored in tint.z (tuftAO = exp(-max(z - 0.25, 0) * tuftShade))
+        const rootShadow = Math.pow(1 - v, 1.55) * 0.92;
+        const troughWave = Math.max(0, -(w1 * 0.72 + w2 * 0.28));
+        const foldTrough = troughWave * (0.42 + 0.58 * v) * (1 - Math.pow(v, 4.2) * 0.52);
+        const pinchShadow = Math.abs(Math.cos(th1)) * 0.18 * (1 - v * 0.45);
+        const veinAO = Math.max(0, -Math.sin(u * Math.PI * 2 * (baseFreq * 4.2) + phaseShift)) * 0.12 * v;
+        const crevVal = 0.25 + (rootShadow * 0.72 + foldTrough * 0.82 + pinchShadow + veinAO);
+        rowCrev.push(crevVal);
       }
       pos.push(row);
+      crevice.push(rowCrev);
     }
 
     // Smooth central-difference vertex normals
@@ -697,17 +734,17 @@ function buildNudibranchRibbon(
       norm.push(rowN);
     }
 
-    return { pos, norm, vSteps, accentBase, accentTip, thickRoot, thickTip };
+    return { pos, norm, crevice, sideSign, vSteps, accentBase, accentTip, thickRoot, thickTip };
   };
 
-  // Build BOTH sides: wide apricot-cream outer ruffled skirt + tight iridescent violet inner ruffle crest
+  // Build BOTH sides: finely pleated apricot-coral translucent outer skirt + soaring non-intersecting liquid iridescent inner crest
   const ribbons: RibbonGrid[] = [
-    // Outer creamy apricot-amber hyperbolic skirts (left & right)
-    buildRibbonLayer(-1, skirtVSteps, 1.12, 0.1, ruffleFreq, 1.25, 0.0, 0.62, 1.0, 0.016, 0.008),
-    buildRibbonLayer(1, skirtVSteps, 1.12, 0.1, ruffleFreq, 1.25, 0.8, 0.62, 1.0, 0.016, 0.008),
-    // Inner glossy iridescent violet-emerald ruffle crests riding right along the dorsal seam!
-    buildRibbonLayer(-1, crestVSteps, 0.45, 0.52, ruffleFreq * 1.42, 0.95, 1.9, 0.36, 0.48, 0.014, 0.009),
-    buildRibbonLayer(1, crestVSteps, 0.45, 0.52, ruffleFreq * 1.42, 0.95, 2.7, 0.36, 0.48, 0.014, 0.009),
+    // Outer hyperbolic pleated skirts (left & right, sweeping cleanly outward & slightly downward)
+    buildRibbonLayer(-1, skirtVSteps, 0.94, -0.05, ruffleFreq, 0.96, 0.0, 0.56, 1.0, 0.016, 0.008, false),
+    buildRibbonLayer(1, skirtVSteps, 0.94, -0.05, ruffleFreq, 0.96, 0.45, 0.56, 1.0, 0.016, 0.008, false),
+    // Inner glossy iridescent amethyst-emerald ruffle crests arching cleanly ABOVE the outer skirt!
+    buildRibbonLayer(-1, crestVSteps, 0.36, 0.68, ruffleFreq * 1.18, 0.62, 1.6, 0.30, 0.49, 0.015, 0.011, true),
+    buildRibbonLayer(1, crestVSteps, 0.36, 0.68, ruffleFreq * 1.18, 0.62, 2.05, 0.30, 0.49, 0.015, 0.011, true),
   ];
 
   // Build plump central dorsal tube grid
@@ -800,10 +837,15 @@ function buildNudibranchRibbon(
       for (let iu = 0; iu <= uSteps; iu++) {
         const c = spinePts[iu]!;
         const a = spineTans[iu]!;
+        // Signed tangent per wing so bilateral rajiform undulation lifts both wings symmetrically!
+        const ax = a.x * rib.sideSign;
+        const ay = a.y * rib.sideSign;
+        const az = a.z * rib.sideSign;
         for (let iv = 0; iv <= rib.vSteps; iv++) {
           const v = iv / rib.vSteps;
           const p = rib.pos[iu]![iv]!;
           const n = rib.norm[iu]![iv]!;
+          const crev = rib.crevice[iu]![iv]!;
           const halfThick = (rib.thickRoot + (rib.thickTip - rib.thickRoot) * v) * normScale;
           positions.push(
             p.x + n.x * halfThick * sign,
@@ -812,9 +854,11 @@ function buildNudibranchRibbon(
           );
           normals.push(n.x * sign, n.y * sign, n.z * sign);
           const acc = rib.accentBase + (rib.accentTip - rib.accentBase) * v;
-          tints.push(acc, 0.95 + v * 0.06, 0);
+          // Slightly warmer/brighter on upper membrane, deeper rich shadow tucked underneath
+          const shellShade = shell === 0 ? 0.94 + v * 0.09 : 0.84 + v * 0.1;
+          tints.push(acc, shellShade, crev);
           budCentres.push(c.x, c.y, c.z);
-          budAxes.push(a.x, a.y, a.z);
+          budAxes.push(ax, ay, az);
         }
       }
     }
@@ -844,9 +888,18 @@ function buildNudibranchRibbon(
     }
   }
 
-  // Surface sampler plants plush coral-pink papillae across the plump dorsal & tail tube
+  // Surface sampler plants plush 360° velvet coral-pink papillae & beads over the entire body + rounded end-caps!
   const sampler: SurfaceSampler = (sRng, out) => {
-    const u = 0.02 + sRng.next() * 0.96;
+    // Extra 10% density on the two rounded head/tail hemisphere domes so zero bare pole skin ever shows!
+    let u: number;
+    const endPick = sRng.next();
+    if (endPick < 0.05) {
+      u = sRng.next() * 0.09;
+    } else if (endPick < 0.1) {
+      u = 0.91 + sRng.next() * 0.09;
+    } else {
+      u = 0.002 + sRng.next() * 0.996;
+    }
     const iu = Math.min(uSteps - 1, Math.floor(u * uSteps));
     const fu = u * uSteps - iu;
     const spine = new THREE.Vector3().lerpVectors(spinePts[iu]!, spinePts[iu + 1]!, fu);
@@ -854,17 +907,16 @@ function buildNudibranchRibbon(
     const up = new THREE.Vector3().lerpVectors(spineUps[iu]!, spineUps[iu + 1]!, fu).normalize();
     const r = spineRadii[iu]! * (1 - fu) + spineRadii[iu + 1]! * fu;
 
-    // On main body (u < 0.80): dorsal dome + lower belly (skipping the ribbon seam flanks);
-    // on curved furry tail (u >= 0.80): full 360-degree plush coverage!
+    // Full 360-degree velvety coverage along spine & head/tail domes, skipping only razor-thin ribbon weld
     let ang: number;
-    if (u >= 0.78) {
+    if (u < 0.09 || u > 0.84) {
       ang = sRng.next() * Math.PI * 2;
-    } else if (sRng.next() < 0.78) {
-      // Dorsal arch [0.18*PI .. 0.82*PI]
-      ang = (0.18 + sRng.next() * 0.64) * Math.PI;
+    } else if (sRng.next() < 0.68) {
+      // Wide dorsal arch [0.02*PI .. 0.98*PI]
+      ang = (0.02 + sRng.next() * 0.96) * Math.PI;
     } else {
-      // Ventral arch [1.18*PI .. 1.82*PI]
-      ang = (1.18 + sRng.next() * 0.64) * Math.PI;
+      // Wide ventral arch [1.02*PI .. 1.98*PI]
+      ang = (1.02 + sRng.next() * 0.96) * Math.PI;
     }
 
     out.normal
@@ -1236,23 +1288,131 @@ function buildSegmentedColony(
     dome.translate(centre.x, centre.y, centre.z);
     appendGeo(dome, centre, axis, 0, 1.0);
 
-    // Prominent sculpted hyperbolic pleated terracotta collar skirt flaring below each segment
+    // Wide, flat, translucent cobalt-violet satin silk ribbons streaming backward in a unified flying octopus wake!
     if (collarFrill > 0.05) {
-      const collar = new THREE.TorusGeometry(radius * 0.98, radius * 0.19 * collarFrill, 14, 64);
-      const pAttr = collar.attributes.position!;
-      for (let k = 0; k < pAttr.count; k++) {
-        const px = pAttr.getX(k);
-        const py = pAttr.getY(k);
-        const pz = pAttr.getZ(k);
-        const ang = Math.atan2(py, px);
-        const pleat =
-          (Math.sin(ang * 10 + i * 1.7) * 0.14 + Math.sin(ang * 20 + i) * 0.045) * collarFrill;
-        pAttr.setXYZ(k, px * (1 + pleat), py * (1 + pleat), pz + pleat * 1.45);
+      const ribbonsPerSeg = 2; // 12 bold flat ribbons streaming gracefully behind the flying body
+      const lenSteps = 36;
+      const wSteps = 6;
+      for (let rIdx = 0; rIdx < ribbonsPerSeg; rIdx++) {
+        const side = rIdx === 0 ? -1 : 1;
+        const laneFrac = ((i + rIdx * 0.5) / Math.max(1, count) - 0.5) * 2.0; // [-1..1] fan spread
+        const phaseSeed = (i * 0.31 + rIdx * 0.53) % 1.0;
+        const ribLen = (1.55 + 0.42 * Math.sin(i * 1.7 + rIdx * 2.4) * 0.5 + 0.2 * (1 - Math.abs(laneFrac))) * collarFrill * 0.85;
+        // True flat silk tape proportions (~0.17..0.22 wide, paper-thin 0.004 thick!)
+        const ribHalfW = 0.095 + 0.022 * ((i + rIdx) % 2);
+
+        // Root welded cleanly to the rear-lateral underside of each segment
+        const rootPt = new THREE.Vector3(
+          centre.x + radius * 0.25,
+          centre.y - radius * 0.28 + side * radius * 0.14,
+          centre.z + side * radius * 0.52,
+        );
+
+        // Unified aerodynamic flying wake streaming gracefully toward (+X, -Y) with gentle fan spread!
+        const sweepOut = new THREE.Vector3(
+          0.86,
+          -0.44 + laneFrac * 0.28,
+          side * (0.34 + 0.14 * Math.abs(laneFrac)),
+        ).normalize();
+        const refUp = new THREE.Vector3(0, 1, 0);
+        const rawSide = new THREE.Vector3().crossVectors(sweepOut, refUp).normalize();
+        const rawUp = new THREE.Vector3().crossVectors(rawSide, sweepOut).normalize();
+
+        const gridP: THREE.Vector3[][] = [];
+        const gridN: THREE.Vector3[][] = [];
+        for (let il = 0; il <= lenSteps; il++) {
+          const v = il / lenSteps; // 0 = welded root, 1 = crisp trailing ribbon tip
+          // Broad satin tape width: gently flares from root, stays wide and flat, tapers cleanly near tip
+          const widthEnv = (0.62 + 0.42 * Math.sin(Math.min(1, v * 1.45) * Math.PI * 0.5)) * (1 - 0.38 * Math.pow(v, 3.2));
+          // Graceful sweeping S-ribbon undulation & subtle 3D silk twist along the ribbon
+          const wave1 = Math.sin(v * Math.PI * 2.25 + phaseSeed * 6.28) * 0.16 * v * ribLen;
+          const wave2 = Math.cos(v * Math.PI * 1.35 + phaseSeed * 4.1) * 0.09 * v * v * ribLen;
+          const arcDroop = -0.26 * v * v * ribLen;
+          const twistAng = side * (0.32 + Math.sin(v * Math.PI * 1.8 + phaseSeed * 6.28) * 0.48) * v;
+
+          const cosT = Math.cos(twistAng);
+          const sinT = Math.sin(twistAng);
+          const localW = rawUp.clone().multiplyScalar(cosT).addScaledVector(rawSide, sinT).normalize();
+          const localN = rawSide.clone().multiplyScalar(cosT).addScaledVector(rawUp, -sinT).normalize();
+
+          const spinePt = rootPt
+            .clone()
+            .addScaledVector(sweepOut, v * ribLen)
+            .addScaledVector(rawUp, wave1 + arcDroop)
+            .addScaledVector(rawSide, wave2);
+
+          const rowP: THREE.Vector3[] = [];
+          const rowN: THREE.Vector3[] = [];
+          for (let iw = 0; iw <= wSteps; iw++) {
+            const u = iw / wSteps - 0.5; // [-0.5 .. 0.5] across broad flat ribbon width
+            const gentleCamber = (0.25 - u * u) * 0.06 * ribHalfW;
+            const p = spinePt
+              .clone()
+              .addScaledVector(localW, u * 2 * ribHalfW * widthEnv)
+              .addScaledVector(localN, gentleCamber);
+            const n = localN
+              .clone()
+              .addScaledVector(localW, -u * 0.18)
+              .normalize();
+            rowP.push(p);
+            rowN.push(n);
+          }
+          gridP.push(rowP);
+          gridN.push(rowN);
+        }
+
+        // Emit crisp double-sided paper-thin silk tape ribbon
+        const halfThick = 0.004;
+        for (let shell = 0; shell < 2; shell++) {
+          const sgn = shell === 0 ? 1 : -1;
+          for (let il = 0; il < lenSteps; il++) {
+            const v0 = il / lenSteps;
+            const v1 = (il + 1) / lenSteps;
+            const acc0 = 0.36 + v0 * 0.64;
+            const acc1 = 0.36 + v1 * 0.64;
+            for (let iw = 0; iw < wSteps; iw++) {
+              const p00 = gridP[il]![iw]!.clone().addScaledVector(gridN[il]![iw]!, halfThick * sgn);
+              const p10 = gridP[il + 1]![iw]!.clone().addScaledVector(gridN[il + 1]![iw]!, halfThick * sgn);
+              const p01 = gridP[il]![iw + 1]!.clone().addScaledVector(gridN[il]![iw + 1]!, halfThick * sgn);
+              const p11 = gridP[il + 1]![iw + 1]!.clone().addScaledVector(gridN[il + 1]![iw + 1]!, halfThick * sgn);
+              const n00 = gridN[il]![iw]!.clone().multiplyScalar(sgn);
+              const n10 = gridN[il + 1]![iw]!.clone().multiplyScalar(sgn);
+              const n01 = gridN[il]![iw + 1]!.clone().multiplyScalar(sgn);
+              const n11 = gridN[il + 1]![iw + 1]!.clone().multiplyScalar(sgn);
+
+              const tris: [THREE.Vector3, THREE.Vector3, number][] =
+                sgn > 0
+                  ? [
+                      [p00, n00, acc0],
+                      [p10, n10, acc1],
+                      [p01, n01, acc0],
+                      [p01, n01, acc0],
+                      [p10, n10, acc1],
+                      [p11, n11, acc1],
+                    ]
+                  : [
+                      [p00, n00, acc0],
+                      [p01, n01, acc0],
+                      [p10, n10, acc1],
+                      [p01, n01, acc0],
+                      [p11, n11, acc1],
+                      [p10, n10, acc1],
+                    ];
+              for (const [vp, vn, va] of tris) {
+                positions.push(vp.x, vp.y, vp.z);
+                normals.push(vn.x, vn.y, vn.z);
+                // Analytical ribbon fold shading (deep midnight-indigo troughs -> luminous cerulean-cobalt crests!)
+                const foldLit = 0.68 + 0.42 * (0.5 + 0.5 * Math.sin(((va - 0.36) / 0.64) * Math.PI * 2.25 + phaseSeed * 6.28));
+                // Encode per-ribbon phaseSeed in tint.z (0..0.24 so tuftAO stays 1.0, shader reads tint.z directly!)
+                tints.push(va, foldLit, phaseSeed * 0.24);
+                budCentres.push(rootPt.x, rootPt.y, rootPt.z);
+                // Hinge axis perpendicular to flying wake so ribbons sweep & undulate smoothly like underwater flags!
+                budAxes.push(rawSide.x, rawSide.y, rawSide.z);
+              }
+            }
+          }
+        }
       }
-      collar.computeVertexNormals();
-      collar.rotateX(Math.PI * 0.5);
-      collar.translate(centre.x, centre.y - radius * 0.58, centre.z);
-      appendGeo(collar, centre, axis, 1, 0.96);
     }
 
     if (anatomy.parapodiaCount > 0) {

@@ -52,19 +52,37 @@ function motionScale(u: HydraUniforms): any {
 /**
  * Living body undulation applied identically to the SDF body vertices and to every seated unit
  * root, so packed units ride the breathing/flapping body instead of floating off it.
- * Rim regions (far from the body axis) flap more than the core, like a swimming mantle.
+ *
+ * Center-driven cloth wave: imagine pushing and pulling a velvet cloth from its center underwater —
+ * the center leads the stroke while outer rings lag behind in radial phase and billow/contract with
+ * fluid inertia as the wave propagates outward to the edges.
  */
 function livingDeform(u: HydraUniforms, p: any): any {
-  const e = motionScale(u).mul(u.bodyFlap.mul(2.0));
+  const e = motionScale(u).mul(u.bodyFlap.mul(1.85));
   const t = u.time;
-  const rim = clamp(p.x.mul(p.x).add(p.z.mul(p.z)), 0.0, 1.6);
-  // Wings (along X) curl up/down together, counter-twist, and a mantle ripple travels along the rim
-  const fold = sin(t.mul(0.62)).mul(p.x.mul(p.x)).mul(0.085);
-  const twist = sin(t.mul(0.47).add(1.3)).mul(p.x.mul(p.z)).mul(0.07);
-  const ripple = sin(t.mul(0.85).add(p.x.mul(1.7)).add(p.z.mul(0.6))).mul(rim).mul(0.028);
-  const lift = fold.add(twist).add(ripple).mul(e);
-  const swell = sin(t.mul(0.55).add(p.y.mul(2.3))).mul(0.014).mul(motionScale(u));
-  return p.add(vec3(0.0, 1.0, 0.0).mul(lift)).add(p.mul(swell));
+  const r2 = p.x.mul(p.x).add(p.z.mul(p.z));
+  const r = sqrt(r2.add(0.0001));
+  const az = atan(p.z, p.x);
+
+  // Outward-propagating radial cloth wave: center (r=0) leads, outer rim lags behind by r * 1.95 rad!
+  const wavePhase = t.mul(1.65).sub(r.mul(1.95));
+  // Center lifts/drops smoothly; outer rim trails behind with amplified cloth-drape swing
+  const clothY = sin(wavePhase).mul(float(0.11).add(pow(r, 1.35).mul(0.19)));
+  // Subtle organic cloth-edge flutter traveling around the perimeter as the wave reaches the rim
+  const rimFlutter = sin(t.mul(2.15).sub(r.mul(2.6)).add(az.mul(2.0)))
+    .mul(clamp(r2, 0.0, 1.5))
+    .mul(0.032);
+  const lift: any = clothY.add(rimFlutter).mul(e);
+
+  // Inextensible cloth billow: as outer rings swing up or down, they draw slightly inward toward the center
+  const radialContract: any = pow(r, 1.25).mul(abs(sin(wavePhase))).mul(-0.085).mul(e);
+  const radDirX: any = p.x.div(r);
+  const radDirZ: any = p.z.div(r);
+
+  const swell = sin(t.mul(0.65).sub(r.mul(1.4))).mul(0.015).mul(motionScale(u));
+  return p
+    .add(vec3(radDirX.mul(radialContract), lift, radDirZ.mul(radialContract)))
+    .add(p.mul(swell));
 }
 
 /**
