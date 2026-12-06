@@ -6,7 +6,10 @@ import { defineConfig, loadEnv, type Plugin } from 'vite';
 function seoFiles(siteUrl: string): Plugin {
   return {
     name: 'hydra-seo-files',
-    apply: 'build',
+    transformIndexHtml: {
+      order: 'pre',
+      handler: (html) => html.replaceAll('%VITE_SITE_URL%', siteUrl),
+    },
     generateBundle() {
       const today = new Date().toISOString().slice(0, 10);
       this.emitFile({
