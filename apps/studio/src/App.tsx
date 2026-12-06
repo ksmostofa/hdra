@@ -423,8 +423,14 @@ export function App() {
       {/* Quiet top-left specimen whisper — zero visual clutter */}
       <header className="pointer-events-none fixed top-5 left-5 flex items-center gap-2.5 text-xs">
         <span
-          className="inline-block h-1.5 w-1.5 rounded-full transition-colors"
-          style={{ backgroundColor: stats?.rebuilding ? 'var(--accent)' : 'var(--ink)' }}
+          role="img"
+          aria-label="hdra"
+          className="inline-block h-[18px] w-[18px] transition-colors"
+          style={{
+            backgroundColor: stats?.rebuilding ? 'var(--accent)' : 'var(--ink)',
+            WebkitMask: 'url(/logo.png) center / contain no-repeat',
+            mask: 'url(/logo.png) center / contain no-repeat',
+          }}
         />
         <span className="font-medium tracking-[-0.01em]" style={{ color: 'var(--ink)' }}>
           {genome.name}
