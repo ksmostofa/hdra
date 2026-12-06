@@ -1,0 +1,59 @@
+/*
+ * Hydra UI Design Tokens — inspired by mostofa.dev
+ * Calm, specimen-first restraint across Light Studio and Abyssal Dark modes.
+ */
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  --background: #fbfbfb;
+  --ink: #171717;
+  --foreground: #6b6b6b;
+  --surface: #f2f2f2;
+  --raised: #ffffff;
+  --surface-glass: rgba(255, 255, 255, 0.78);
+
+  --border: rgba(0, 0, 0, 0.06);
+  --border-strong: rgba(0, 0, 0, 0.14);
+
+  --accent: #e8432a;
+  --accent-soft: rgba(232, 67, 42, 0.1);
+  --ring: #fc6401;
+
+  --tray-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.04),
+    0 10px 28px rgba(0, 0, 0, 0.06),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.06);
+
+  --font-sans: "Public Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --background: #141416;
+  --ink: #f2f2f2;
+  --foreground: #a3a3a3;
+  --surface: #232323;
+  --raised: #262626;
+  --surface-glass: rgba(30, 30, 34, 0.76);
+
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+
+  --accent: #e8432a;
+  --accent-soft: rgba(232, 67, 42, 0.16);
+  --ring: #fc6401;
+
+  --tray-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.25),
+    0 14px 36px rgba(0, 0, 0, 0.42),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
