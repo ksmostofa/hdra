@@ -841,129 +841,181 @@ export class HydraEngine {
   }
 
   /**
-   * Advance the living-motion simulation by `dt` seconds.
-   * Modeled on real marine biomechanics (autonomous goal-seeking, exponentially damped steering,
-   * burst-and-glide propulsion cadence, hydrodynamic banking into turns, and full 3D inertial wake lag)
-   * so every specimen swims, glides, and turns like a real living organism rather than a spinning blob.
+   * Advance the living-motion simulation by `dt` seconds with species-specific marine biomechanics:
+   * - `nudibranch_ribbon`: Rajiform Spanish-dancer gliding S-arcs with turn banking & burst-glide strokes
+   * - `segmented_colony`: Octopus/siphonophore pulsed jet-propulsion surge + weightless skirt-flare hover
+   * - `velvet_saddle_disc`: Buoyant vertical cloth-bell pumping lift + gentle tilting drift
+   * - `coral_velvet_cup`: Grounded benthic kinetic anemone poise (stately breathing tilt, zero darting)
+   * - `branching_coral`: Serene deep-ocean tidal current sway & weightless suspended drift
+   * - `budding_colony`: Alien zero-gravity abyssal buoyancy with unhurried curiosity attitude pauses
    */
   private stepMotion(dt: number): void {
     this.wallClock += dt;
     const w = this.wallClock;
     const m = this.genome.motion;
-    const e = 0.32 + this.genome.macro.motionEnergy * 1.18;
-    const tumble = Math.max(0.25, (m.tumble ?? 0.5) * 1.6);
+    const arch = this.genome.archetype;
+    const e = 0.32 + this.genome.macro.motionEnergy * 1.15;
+    const tumble = Math.max(0.2, (m.tumble ?? 0.5) * 1.45);
+    const seedOff = (this.genome.seed % 29) * 0.37;
 
-    // Deterministic per-specimen pseudo-random helper for repeatable organic waypoints
     const nextRand = (salt: number) => {
       this.motionSeed = (this.motionSeed * 1664525 + 1013904223 + Math.floor(salt * 97)) >>> 0;
       return (this.motionSeed & 0xffffff) / 0x1000000;
     };
-
-    // 1. Autonomous 3D waypoint selection inside a gentle studio aquarium volume (keeps specimen framed!)
-    const dxG = this.goalPos.x - this.creaturePos.x;
-    const dyG = this.goalPos.y - this.creaturePos.y;
-    const dzG = this.goalPos.z - this.creaturePos.z;
-    const distToGoal = Math.hypot(dxG, dyG, dzG);
-
-    if (w > this.goalUntil || distToGoal < 0.14) {
-      const seedSalt = (this.genome.seed || 17) * 0.013 + w;
-      const az = nextRand(seedSalt) * Math.PI * 2;
-      const rXZ = 0.14 + nextRand(seedSalt + 1) * 0.24;
-      const gy = (nextRand(seedSalt + 2) - 0.5) * 0.26;
-      this.goalPos.set(Math.cos(az) * rXZ, gy, Math.sin(az) * rXZ);
-      this.goalUntil = w + 4.8 + nextRand(seedSalt + 3) * 4.5;
-    }
-
-    // 2. Curiosity steering with organic multi-harmonic wander + soft aquarium boundary return
-    const invD = 1 / Math.max(distToGoal, 0.001);
-    let steerX = dxG * invD;
-    let steerY = dyG * invD;
-    let steerZ = dzG * invD;
-
-    const wander =
-      0.22 * Math.sin(0.42 * w + (this.genome.seed % 19)) +
-      0.07 * Math.sin(1.13 * w + (this.genome.seed % 7));
-    const cosW = Math.cos(wander);
-    const sinW = Math.sin(wander);
-    const rx = steerX * cosW - steerZ * sinW;
-    const rz = steerX * sinW + steerZ * cosW;
-    steerX = rx;
-    steerZ = rz;
-
-    // Soft elastic containment so the creature turns gracefully back into frame before reaching the edge
-    const rCenter = Math.hypot(this.creaturePos.x, this.creaturePos.z);
-    if (rCenter > 0.28) {
-      const push = ((rCenter - 0.28) / 0.18) * 2.2;
-      steerX -= (this.creaturePos.x / rCenter) * push;
-      steerZ -= (this.creaturePos.z / rCenter) * push;
-    }
-    if (Math.abs(this.creaturePos.y) > 0.16) {
-      steerY -= Math.sign(this.creaturePos.y) * ((Math.abs(this.creaturePos.y) - 0.16) / 0.12) * 2.0;
-    }
-
-    const targetYaw = Math.atan2(steerX, steerZ);
-    const horizLen = Math.max(0.001, Math.hypot(steerX, steerZ));
-    const targetPitch = Math.max(-0.34, Math.min(0.34, Math.atan2(-steerY, horizLen) * 0.55));
-
     const wrapAngle = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
-    const yawErr = wrapAngle(targetYaw - this.headingYaw);
-    const pitchErr = wrapAngle(targetPitch - this.headingPitch);
 
-    // Exponentially damped angular velocity (smooth koi-like inertial steering, zero jitter!)
-    const maxYawRate = (0.48 + Math.abs(m.turn) * 0.65) * e;
-    const desiredYawVel = Math.max(-maxYawRate, Math.min(maxYawRate, yawErr * 1.15));
-    const steerSmooth = 1 - Math.exp(-dt * 3.6);
-    this.yawVel += (desiredYawVel - this.yawVel) * steerSmooth;
-    this.headingYaw = wrapAngle(this.headingYaw + this.yawVel * dt);
+    if (arch === 'nudibranch_ribbon') {
+      // 1. Spanish-dancer nudibranch: graceful curved underwater S-arcs, rajiform burst-glide & banking
+      const dxG = this.goalPos.x - this.creaturePos.x;
+      const dyG = this.goalPos.y - this.creaturePos.y;
+      const dzG = this.goalPos.z - this.creaturePos.z;
+      const distG = Math.hypot(dxG, dyG, dzG);
+      if (w > this.goalUntil || distG < 0.14) {
+        const az = nextRand(w + seedOff) * Math.PI * 2;
+        const rXZ = 0.16 + nextRand(w + 1) * 0.2;
+        this.goalPos.set(Math.cos(az) * rXZ, (nextRand(w + 2) - 0.5) * 0.22, Math.sin(az) * rXZ);
+        this.goalUntil = w + 5.0 + nextRand(w + 3) * 4.0;
+      }
+      const invD = 1 / Math.max(distG, 0.001);
+      let sx = dxG * invD;
+      let sy = dyG * invD;
+      let sz = dzG * invD;
+      const wander = 0.2 * Math.sin(0.45 * w + seedOff) + 0.06 * Math.sin(1.15 * w);
+      const cw = Math.cos(wander);
+      const sw = Math.sin(wander);
+      const rx = sx * cw - sz * sw;
+      sz = sx * sw + sz * cw;
+      sx = rx;
+      const rC = Math.hypot(this.creaturePos.x, this.creaturePos.z);
+      if (rC > 0.26) {
+        const push = ((rC - 0.26) / 0.16) * 2.4;
+        sx -= (this.creaturePos.x / rC) * push;
+        sz -= (this.creaturePos.z / rC) * push;
+      }
+      const targetYaw = Math.atan2(sx, sz);
+      const targetPitch = Math.max(-0.3, Math.min(0.3, Math.atan2(-sy, Math.max(0.001, Math.hypot(sx, sz))) * 0.5));
+      const yawErr = wrapAngle(targetYaw - this.headingYaw);
+      const pitchErr = wrapAngle(targetPitch - this.headingPitch);
+      const maxYaw = (0.44 + Math.abs(m.turn) * 0.55) * e;
+      const steerK = 1 - Math.exp(-dt * 3.4);
+      this.yawVel += (Math.max(-maxYaw, Math.min(maxYaw, yawErr * 1.1)) - this.yawVel) * steerK;
+      this.headingYaw = wrapAngle(this.headingYaw + this.yawVel * dt);
+      this.pitchVel += (Math.max(-0.3 * e, Math.min(0.3 * e, pitchErr)) - this.pitchVel) * steerK;
+      this.headingPitch += this.pitchVel * dt;
 
-    const desiredPitchVel = Math.max(-0.35 * e, Math.min(0.35 * e, pitchErr * 1.1));
-    this.pitchVel += (desiredPitchVel - this.pitchVel) * steerSmooth;
-    this.headingPitch += this.pitchVel * dt;
+      this.burstPhase += dt * (0.78 + Math.abs(this.yawVel) * 0.7) * e;
+      const stroke = Math.pow(Math.max(0, Math.sin(this.burstPhase * 2.0)), 2.0);
+      const targetDrive = 0.34 + stroke * 0.52 + Math.min(0.3, Math.abs(this.yawVel));
+      this.swimDrive += (targetDrive - this.swimDrive) * (1 - Math.exp(-dt * 3.8));
+      const spdGoal = 0.072 * e * (0.55 + this.swimDrive * 1.25);
+      this.swimSpeed += (spdGoal - this.swimSpeed) * (1 - Math.exp(-dt * (stroke > 0.3 ? 3.5 : 1.3)));
 
-    // 3. Burst-and-Glide swimming cadence (propulsion stroke -> momentum coast -> calm glide!)
-    this.burstPhase += dt * (0.72 + Math.abs(this.yawVel) * 0.85) * e;
-    const strokePulse = Math.pow(Math.max(0, Math.sin(this.burstPhase * 2.1)), 2.2);
-    const turnEffort = Math.min(1, Math.abs(this.yawVel) * 1.6);
-    const targetDrive = 0.28 + strokePulse * 0.58 + turnEffort * 0.35;
-    this.swimDrive += (targetDrive - this.swimDrive) * (1 - Math.exp(-dt * 4.2));
+      const cp = Math.cos(this.headingPitch);
+      this.creaturePos.x = Math.max(-0.38, Math.min(0.38, this.creaturePos.x + Math.sin(this.headingYaw) * cp * this.swimSpeed * dt));
+      this.creaturePos.y = Math.max(-0.22, Math.min(0.22, this.creaturePos.y + (-Math.sin(this.headingPitch) * this.swimSpeed + 0.014 * Math.sin(w * 0.9)) * dt));
+      this.creaturePos.z = Math.max(-0.38, Math.min(0.38, this.creaturePos.z + Math.cos(this.headingYaw) * cp * this.swimSpeed * dt));
 
-    // Speed surges on propulsion strokes, then glides gracefully under hydrodynamic water drag
-    const cruiseSpeed = 0.075 * e;
-    const burstTarget = cruiseSpeed * (0.55 + this.swimDrive * 1.35);
-    this.swimSpeed += (burstTarget - this.swimSpeed) * (1 - Math.exp(-dt * (strokePulse > 0.35 ? 3.8 : 1.35)));
+      const targetBank = Math.max(-0.38, Math.min(0.38, -this.yawVel * 0.65 * tumble));
+      this.bankRoll += (targetBank - this.bankRoll) * (1 - Math.exp(-dt * 3.0));
+      this.simTime += dt * (0.72 + 0.58 * this.swimDrive);
+      this.bodyEuler.set(this.headingPitch, this.headingYaw, this.bankRoll, 'YXZ');
+    } else if (arch === 'segmented_colony') {
+      // 2. Metameric Octopus / Siphonophore: rhythmic jet-pulse thrust followed by weightless skirt-flare glide
+      this.burstPhase += dt * 0.68 * e;
+      const pulse = Math.pow(Math.max(0, Math.sin(this.burstPhase * Math.PI)), 3.2); // crisp thrust, long calm coast
+      this.swimDrive += (0.24 + pulse * 0.76 - this.swimDrive) * (1 - Math.exp(-dt * 4.5));
+      const yawDrift = -0.14 * e * (0.55 + 0.65 * Math.sin(w * 0.28 + seedOff));
+      this.yawVel += (yawDrift - this.yawVel) * (1 - Math.exp(-dt * 2.2));
+      this.headingYaw = wrapAngle(this.headingYaw + this.yawVel * dt);
 
-    // Integrate 3D swimming translation along heading
-    const cosP = Math.cos(this.headingPitch);
-    const fwdX = Math.sin(this.headingYaw) * cosP;
-    const fwdY = -Math.sin(this.headingPitch);
-    const fwdZ = Math.cos(this.headingYaw) * cosP;
+      // Gentle upward-forward buoyant surge on every skirt contraction, slow weightless sink during recovery
+      const targetY = 0.095 * Math.sin(this.burstPhase * Math.PI - 0.55) * e;
+      const targetX = 0.14 * Math.sin(w * 0.24 + seedOff) * e;
+      const targetZ = 0.1 * Math.cos(w * 0.19 + seedOff) * e;
+      const posK = 1 - Math.exp(-dt * 2.4);
+      this.creaturePos.x += (targetX - this.creaturePos.x) * posK;
+      this.creaturePos.y += (targetY - this.creaturePos.y) * posK;
+      this.creaturePos.z += (targetZ - this.creaturePos.z) * posK;
 
-    this.creaturePos.x += fwdX * this.swimSpeed * dt;
-    this.creaturePos.y += (fwdY * this.swimSpeed + 0.018 * Math.sin(w * 0.85) * e) * dt;
-    this.creaturePos.z += fwdZ * this.swimSpeed * dt;
-    // Soft leash clamp so extreme dt spikes can never lose the specimen
-    this.creaturePos.x = Math.max(-0.42, Math.min(0.42, this.creaturePos.x));
-    this.creaturePos.y = Math.max(-0.24, Math.min(0.24, this.creaturePos.y));
-    this.creaturePos.z = Math.max(-0.42, Math.min(0.42, this.creaturePos.z));
+      this.headingPitch = (0.12 * pulse + 0.06 * Math.sin(w * 0.42)) * e;
+      this.bankRoll = (0.09 * Math.sin(w * 0.34 + 1.1) - this.yawVel * 0.35) * e;
+      this.simTime += dt * (0.7 + 0.65 * this.swimDrive);
+      this.bodyEuler.set(this.headingPitch, this.headingYaw, this.bankRoll, 'YXZ');
+    } else if (arch === 'velvet_saddle_disc') {
+      // 3. Velvet Saddle Disc: vertical cloth-bell pumping lift synchronized with center-driven cloth wave
+      this.simTime += dt;
+      const bellPhase = this.simTime * 1.65;
+      // Rises buoyantly right after the center pulls down / rim sweeps water downward
+      const liftY = 0.12 * Math.sin(bellPhase - 0.85) * e;
+      const driftX = 0.12 * Math.sin(w * 0.27 + seedOff) * e;
+      const driftZ = 0.1 * Math.cos(w * 0.22 + seedOff) * e;
+      const posK = 1 - Math.exp(-dt * 2.8);
+      this.creaturePos.x += (driftX - this.creaturePos.x) * posK;
+      this.creaturePos.y += (liftY - this.creaturePos.y) * posK;
+      this.creaturePos.z += (driftZ - this.creaturePos.z) * posK;
 
-    // 4. Hydrodynamic banking into turns + subtle organic breathing pitch
-    const targetBank = Math.max(-0.42, Math.min(0.42, -this.yawVel * 0.68 * tumble));
-    this.bankRoll += (targetBank - this.bankRoll) * (1 - Math.exp(-dt * 3.2));
+      this.headingYaw = wrapAngle(this.headingYaw - (0.08 + Math.abs(m.turn) * 0.35) * e * dt);
+      this.headingPitch = (0.14 * Math.sin(w * 0.38) + 0.05 * Math.cos(bellPhase)) * e * tumble;
+      this.bankRoll = 0.16 * Math.sin(w * 0.31 + 1.6) * e * tumble;
+      this.bodyEuler.set(this.headingPitch, this.headingYaw, this.bankRoll, 'YXZ');
+    } else if (arch === 'coral_velvet_cup') {
+      // 4. Coral Velvet Cup: grounded benthic kinetic anemone poise (stately breathing tilt, zero darting)
+      this.simTime += dt;
+      const breatheY = 0.028 * Math.sin(w * 0.58 + seedOff) * e;
+      const posK = 1 - Math.exp(-dt * 3.0);
+      this.creaturePos.x += (0 - this.creaturePos.x) * posK;
+      this.creaturePos.y += (breatheY - this.creaturePos.y) * posK;
+      this.creaturePos.z += (0 - this.creaturePos.z) * posK;
 
-    // Advance shader wave phase coupled to live propulsion drive (strokes accelerate on bursts, coast on glides!)
-    this.simTime += dt * (0.68 + 0.68 * this.swimDrive);
+      this.headingYaw = wrapAngle(this.headingYaw - 0.075 * e * dt);
+      this.headingPitch = 0.075 * Math.sin(w * 0.34 + seedOff) * e;
+      this.bankRoll = 0.065 * Math.cos(w * 0.29 + 0.9) * e;
+      this.bodyEuler.set(this.headingPitch, this.headingYaw, this.bankRoll, 'YXZ');
+    } else if (arch === 'branching_coral') {
+      // 5. Branching Coral Hydra: serene pelagic tidal current sway & suspended abyssal rotation
+      this.simTime += dt;
+      const currentX = 0.075 * Math.sin(w * 0.31 + seedOff) * e;
+      const currentY = (0.042 * Math.sin(w * 0.52 + 0.6) + 0.014 * Math.sin(w * 1.18)) * e;
+      const currentZ = 0.055 * Math.cos(w * 0.26 + seedOff) * e;
+      const posK = 1 - Math.exp(-dt * 2.5);
+      this.creaturePos.x += (currentX - this.creaturePos.x) * posK;
+      this.creaturePos.y += (currentY - this.creaturePos.y) * posK;
+      this.creaturePos.z += (currentZ - this.creaturePos.z) * posK;
+
+      const dir = m.turn < 0 ? -1 : 1;
+      const tidalYaw = dir * (0.08 + Math.abs(m.turn) * 0.48) * e * (0.75 + 0.35 * Math.sin(w * 0.32));
+      this.headingYaw = wrapAngle(this.headingYaw + tidalYaw * dt);
+      this.headingPitch = 0.11 * Math.sin(w * 0.37 + seedOff) * e;
+      this.bankRoll = 0.095 * Math.sin(w * 0.29 + 1.8) * e;
+      this.bodyEuler.set(this.headingPitch, this.headingYaw, this.bankRoll, 'YXZ');
+    } else {
+      // 6. Budding Colony (Abyssal, Cobalt, Obsidian, Pangolin): unhurried abyssal zero-gravity attitude pauses
+      this.simTime += dt;
+      // Periodic calm "pause & observe" cadence (pauses gently, then drifts smoothly to a new angle!)
+      const driftEnvelope = 0.32 + 0.68 * Math.pow(0.5 + 0.5 * Math.sin(w * 0.42 + seedOff), 1.6);
+      const dir = m.turn < 0 ? -1 : 1;
+      const yawRate = dir * (0.075 + Math.abs(m.turn) * 0.42) * e * driftEnvelope;
+      this.yawVel += (yawRate - this.yawVel) * (1 - Math.exp(-dt * 2.2));
+      this.headingYaw = wrapAngle(this.headingYaw + this.yawVel * dt);
+
+      const floatX = 0.065 * Math.sin(w * 0.23 + seedOff) * e;
+      const floatY = (0.048 * Math.sin(w * 0.46 + 0.4) + 0.012 * Math.sin(w * 1.12)) * e;
+      const floatZ = 0.055 * Math.cos(w * 0.21 + seedOff) * e;
+      const posK = 1 - Math.exp(-dt * 2.2);
+      this.creaturePos.x += (floatX - this.creaturePos.x) * posK;
+      this.creaturePos.y += (floatY - this.creaturePos.y) * posK;
+      this.creaturePos.z += (floatZ - this.creaturePos.z) * posK;
+
+      this.headingPitch = (0.12 * Math.sin(w * 0.31 + seedOff) + 0.03 * Math.sin(w * 0.87)) * e * tumble;
+      this.bankRoll = (0.1 * Math.sin(w * 0.25 + 1.9) - this.yawVel * 0.28) * e * tumble;
+      this.bodyEuler.set(this.headingPitch, this.headingYaw, this.bankRoll, 'YXZ');
+    }
+
     this.uniforms.time.value = this.simTime;
-
-    this.bodyEuler.set(
-      this.headingPitch + 0.045 * Math.sin(w * 0.62) * e * tumble,
-      this.headingYaw,
-      this.bankRoll,
-      'YXZ',
-    );
     this.bodyQuat.setFromEuler(this.bodyEuler);
     this.uniforms.bodyMatrix.value.compose(this.creaturePos, this.bodyQuat, this.unitScale);
 
-    // 5. Full 3D inertial wake lag (appendages trail smoothly behind actual turns, dives & propulsion bursts!)
+    // Full 3D inertial wake lag so tentacles, hairs & skirts trail smoothly behind real motion!
     const lag = 1 - Math.exp(-dt / 0.38);
     this.wakeQuat.slerp(this.bodyQuat, lag);
     this.wakePos.lerp(this.creaturePos, lag);
