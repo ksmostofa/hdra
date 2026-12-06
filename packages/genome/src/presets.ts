@@ -51,7 +51,7 @@ export const SPECIES_PRESETS: readonly SpeciesPreset[] = [
         translucency: 0.62,
         wetness: 0.26,
         iridescence: 0.0,
-        motionEnergy: 0.34,
+        motionEnergy: 0.42,
         macroDepthOfField: 0.36,
       },
       anatomy: {
@@ -112,8 +112,11 @@ export const SPECIES_PRESETS: readonly SpeciesPreset[] = [
         backdropGradient: 0.85,
       },
       motion: {
-        turn: -0.05,
-        sway: 0.35,
+        // Matched to Creature Machine 0:19–0:21: slow rolling tumble (~0.2 rad/s), wings curling
+        turn: -0.12,
+        tumble: 0.85,
+        flap: 0.7,
+        sway: 0.45,
         wave: 0.24,
         waveSpeed: 0.28,
       },

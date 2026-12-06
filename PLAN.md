@@ -56,6 +56,15 @@ Organ
 - **Physical Sculpted Material:** Clean GGX (`roughness 0.3–0.6`), tinted wrap-SSS scatter, Charlie felt/velvet sheen, optional per-unit clearcoat/iridescence. Zero glow hacks or light-studio bloom washout.
 - **Isolated Abyssal Glass Profile:** Preserves Theo's frosted `viewportMipTexture` refraction + matte velvet beads cleanly without polluting the matte studio shader.
 
+
+### Living Motion Engine
+- **Body drift (CPU, `HydraEngine.stepMotion`):** breathing yaw + incommensurate pitch/roll tumble (body-frame `YXZ`) + bob, scaled by `macro.motionEnergy` and per-species `motion.tumble`; real-time sim clock (only stalls >125ms clamped).
+- **Living deform (GPU, `livingDeform`):** wing fold, counter-twist and travelling mantle ripple (`motion.flap`) applied identically to body vertices and every seated unit root, so units ride the body.
+- **Secondary motion:** a 0.35s-lagged wake matrix gives inertial drag (tips trail rotation); travelling ripple + phase-lagged whip propagate root→tip.
+- **Camera:** handheld micro-shake + slow macro push-in breath.
+- **Harness:** `__HYDRA__.advanceSimulation(seconds)` steps sim-time deterministically for motion captures.
+- **Reference:** `velvet-saddle-disc` tuned against Creature Machine 0:19–0:21 (~0.2 rad/s rolling tumble, wings curling).
+
 ---
 
 ## 4. Gate-Driven Visual Hill-Climb Roadmap

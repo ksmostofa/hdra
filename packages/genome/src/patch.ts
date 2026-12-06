@@ -714,6 +714,8 @@ export function breedGenomes(
       budAxis: pick(parentA.motion.budAxis, parentB.motion.budAxis),
       beadWave: lerpNum(parentA.motion.beadWave, parentB.motion.beadWave, 2),
       ribbonSwim: lerpNum(parentA.motion.ribbonSwim, parentB.motion.ribbonSwim, 2),
+      tumble: lerpNum(parentA.motion.tumble ?? 0.5, parentB.motion.tumble ?? 0.5, 2),
+      flap: lerpNum(parentA.motion.flap ?? 0.5, parentB.motion.flap ?? 0.5, 2),
     },
     camera: {
       position: [

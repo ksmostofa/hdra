@@ -44,6 +44,40 @@ function staggeredUnfurl(u: HydraUniforms, seed: any): any {
   return float(1.0).sub(inv.mul(inv).mul(inv));
 }
 
+/** Shared motion energy scale [~0.35..1.6] so every organ layer moves with one coherent personality. */
+function motionScale(u: HydraUniforms): any {
+  return mix(float(0.35), float(1.6), u.macroMotionEnergy);
+}
+
+/**
+ * Living body undulation applied identically to the SDF body vertices and to every seated unit
+ * root, so packed units ride the breathing/flapping body instead of floating off it.
+ * Rim regions (far from the body axis) flap more than the core, like a swimming mantle.
+ */
+function livingDeform(u: HydraUniforms, p: any): any {
+  const e = motionScale(u).mul(u.bodyFlap.mul(2.0));
+  const t = u.time;
+  const rim = clamp(p.x.mul(p.x).add(p.z.mul(p.z)), 0.0, 1.6);
+  // Wings (along X) curl up/down together, counter-twist, and a mantle ripple travels along the rim
+  const fold = sin(t.mul(0.62)).mul(p.x.mul(p.x)).mul(0.085);
+  const twist = sin(t.mul(0.47).add(1.3)).mul(p.x.mul(p.z)).mul(0.07);
+  const ripple = sin(t.mul(0.85).add(p.x.mul(1.7)).add(p.z.mul(0.6))).mul(rim).mul(0.028);
+  const lift = fold.add(twist).add(ripple).mul(e);
+  const swell = sin(t.mul(0.55).add(p.y.mul(2.3))).mul(0.014).mul(motionScale(u));
+  return p.add(vec3(0.0, 1.0, 0.0).mul(lift)).add(p.mul(swell));
+}
+
+/**
+ * Secondary drag: the wake matrix lags the body by ~0.35s, so (wake - body) at a root is the
+ * inertial offset a soft appendage tip should trail by. Clamped so fast tumbles never kink.
+ */
+function wakeDrag(u: HydraUniforms, rootLocal: any, rootWorld: any, maxLen: any): any {
+  const wakeRoot = u.wakeMatrix.mul(vec4(rootLocal, 1.0)).xyz;
+  const d = wakeRoot.sub(rootWorld).mul(2.6);
+  const len = max(sqrt(dot(d, d)), 0.0001);
+  return d.mul(clamp(maxLen.div(len), 0.0, 1.0));
+}
+
 // ---------------------------------------------------------------------------
 // 1. Organ Smooth SDF Body Material (Pitch-Velvet Base Bed — Zero Plastic Skin!)
 // ---------------------------------------------------------------------------
@@ -69,7 +103,7 @@ export function createOrganBodyMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
   mat.thicknessDistortionNode = float(0.6);
   mat.thicknessAttenuationNode = float(1.6);
 
-  const worldPos = u.bodyMatrix.mul(vec4(positionGeometry, 1.0)).xyz;
+  const worldPos = u.bodyMatrix.mul(vec4(livingDeform(u, positionGeometry), 1.0)).xyz;
   const worldNorm = normalize(u.bodyMatrix.mul(vec4(normalGeometry, 0.0)).xyz).toVarying();
   mat.positionNode = worldPos;
   mat.normalNode = transformNormalToView(worldNorm);
@@ -91,17 +125,18 @@ export function createOrganDomeMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
   const seed = bentSeed.w;
   const unfurl = staggeredUnfurl(u, seed);
 
-  // Transform root & frame by gentle living body matrix
-  const rootWorld = u.bodyMatrix.mul(vec4(posRad.xyz, 1.0)).xyz;
+  // Transform root & frame by the living (undulating) body
+  const rootLocal = livingDeform(u, posRad.xyz);
+  const rootWorld = u.bodyMatrix.mul(vec4(rootLocal, 1.0)).xyz;
   const outward = normalize(u.bodyMatrix.mul(vec4(normAo.xyz, 0.0)).xyz);
   const flowW = normalize(u.bodyMatrix.mul(vec4(flowMix.xyz, 0.0)).xyz);
   const sideA = normalize(flowW.sub(outward.mul(dot(flowW, outward))));
   const sideB = cross(outward, sideA);
 
   // Organic micro-breathing sway along surface normal
-  const energy = mix(float(0.15), float(1.35), u.macroMotionEnergy);
+  const energy = motionScale(u);
   const breathe = sin(u.time.mul(1.25).add(seed.mul(12.56)).add(rootWorld.x.mul(2.1)))
-    .mul(0.04)
+    .mul(0.05)
     .mul(energy);
   const unitScale = mix(float(0.72), float(1.42), clamp(u.beadSize.div(3.0), 0.0, 1.0));
   const r = posRad.w.mul(unitScale).mul(float(1.0).add(breathe)).mul(unfurl);
@@ -114,7 +149,10 @@ export function createOrganDomeMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
   const s = sin(theta);
   const ring = sideA.mul(positionGeometry.x).add(sideB.mul(positionGeometry.z));
   const domeOffset = ring.mul(s).add(outward.mul(c.mul(domeAspect)));
-  const domeCenter = rootWorld.add(outward.mul(r.mul(mix(float(0.88), float(1.05), isCup))));
+  const domeLean = wakeDrag(u, rootLocal, rootWorld, r.mul(0.35)).mul(positionGeometry.y);
+  const domeCenter = rootWorld
+    .add(outward.mul(r.mul(mix(float(0.88), float(1.05), isCup))))
+    .add(domeLean);
   const surfNorm = normalize(ring.mul(s).add(outward.mul(c.div(domeAspect))));
 
   const vY = yT.toVarying();
@@ -197,7 +235,8 @@ export function createOrganFingerMaterial(u: HydraUniforms): MeshSSSNodeMaterial
   const seed = bentSeed.w;
   const unfurl = staggeredUnfurl(u, seed);
 
-  const rootWorld = u.bodyMatrix.mul(vec4(posRad.xyz, 1.0)).xyz;
+  const rootLocal = livingDeform(u, posRad.xyz);
+  const rootWorld = u.bodyMatrix.mul(vec4(rootLocal, 1.0)).xyz;
   const outward = normalize(u.bodyMatrix.mul(vec4(normAo.xyz, 0.0)).xyz);
   const flowW = normalize(u.bodyMatrix.mul(vec4(flowMix.xyz, 0.0)).xyz);
   const flowOrtho = normalize(flowW.sub(outward.mul(dot(flowW, outward))));
@@ -211,11 +250,15 @@ export function createOrganFingerMaterial(u: HydraUniforms): MeshSSSNodeMaterial
     .mul(mix(float(0.86), float(1.16), seed))
     .mul(float(0.25).add(unfurl.mul(0.75)));
 
-  // Gentle organic current sway along tips
-  const energy = mix(float(0.15), float(1.35), u.macroMotionEnergy);
-  const wavePhase = u.time.mul(1.1).add(seed.mul(14.2)).sub(rootWorld.x.mul(1.8));
-  const swaySide = sin(wavePhase).mul(0.045).mul(u.sway).mul(energy);
-  const swayArch = cos(wavePhase.mul(0.85)).mul(0.032).mul(u.sway).mul(energy);
+  // Living current: a travelling ripple sweeps across the palisade (neighbours move together),
+  // per-finger jitter keeps it organic, and inertial wake drag makes tips trail body rotation.
+  const energy = motionScale(u);
+  const swayAmt = fingerLen.mul(float(0.3).add(u.sway.mul(0.5))).mul(energy);
+  const ripple = u.time.mul(1.35).sub(rootLocal.x.mul(2.4)).sub(rootLocal.z.mul(1.3));
+  const wavePhase = ripple.add(seed.mul(1.9));
+  const swaySide = sin(wavePhase).mul(swayAmt).mul(0.55);
+  const swayArch = cos(wavePhase.mul(0.83).add(0.7)).mul(swayAmt).mul(0.4);
+  const drag = wakeDrag(u, rootLocal, rootWorld, fingerLen.mul(0.45));
 
   // Target 1/2: crisp hugging outward comb; Target 6L: fleshy hugging matte coral folds draping smoothly over lip!
   const archCurl = mix(float(0.55), float(1.2), clamp(u.stiff.oneMinus(), 0.0, 1.0));
@@ -226,10 +269,14 @@ export function createOrganFingerMaterial(u: HydraUniforms): MeshSSSNodeMaterial
     const flowDist = pow(s, mix(float(1.28), float(1.08), isCup)).mul(
       fingerLen.mul(flowSweep).mul(archCurl),
     );
+    // s^2 bend + a phase-lagged whip term so motion propagates root -> tip like soft tissue
+    const bend = s.mul(s);
+    const whip = sin(wavePhase.sub(s.mul(1.4))).mul(swayAmt).mul(0.18).mul(bend).mul(s);
     return rootWorld
       .add(outward.mul(outDist))
-      .add(flowOrtho.mul(flowDist.add(swayArch.mul(s).mul(s))))
-      .add(sideDir.mul(swaySide.mul(s).mul(s)));
+      .add(flowOrtho.mul(flowDist.add(swayArch.mul(bend))))
+      .add(sideDir.mul(swaySide.mul(bend).add(whip)))
+      .add(drag.mul(bend));
   };
 
   const spinePt = evalCurve(t);

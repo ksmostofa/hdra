@@ -732,9 +732,52 @@ export class HydraEngine {
     this.rafId = requestAnimationFrame(tick);
   }
 
+  /**
+   * Advance the living-motion simulation by `dt` seconds (body drift, tumble, wake lag).
+   * Separated from rendering so tests/captures can step sim-time deterministically.
+   */
+  private stepMotion(dt: number): void {
+    this.simTime += dt;
+    this.uniforms.time.value = this.simTime;
+    const t = this.simTime;
+    const m = this.genome.motion;
+
+    // Living drift: steady yaw whose speed breathes, plus incommensurate pitch/roll tumble and bob.
+    // Amplitudes scale with macro motion energy so calm specimens float and lively ones swim.
+    const e = 0.35 + this.genome.macro.motionEnergy * 1.25;
+    const tumble = (m.tumble ?? 0.5) * 2;
+    const dir = m.turn < 0 ? -1 : 1;
+    const yawRate = dir * (0.1 + Math.abs(m.turn) * 0.6) * e * (1 + 0.45 * Math.sin(t * 0.37));
+    this.turnAngle += yawRate * dt;
+
+    const bobY = (0.045 * Math.sin(t * 0.71) + 0.015 * Math.sin(t * 1.63 + 1.1)) * e;
+    this.bodyEuler.set(
+      (0.2 * Math.sin(t * 0.45) + 0.05 * Math.sin(t * 1.27 + 0.4)) * e * tumble,
+      this.turnAngle,
+      (0.17 * Math.sin(t * 0.36 + 2.0) + 0.04 * Math.sin(t * 1.09)) * e * tumble,
+      'YXZ',
+    );
+    this.bodyQuat.setFromEuler(this.bodyEuler);
+    this.uniforms.bodyMatrix.value.compose(this.bodyPos.set(0, bobY, 0), this.bodyQuat, this.unitScale);
+
+    const lag = 1 - Math.exp(-dt / 0.35);
+    this.wakeQuat.slerp(this.bodyQuat, lag);
+    this.wakeY += (bobY - this.wakeY) * lag;
+    this.uniforms.wakeMatrix.value.compose(
+      this.bodyPos.set(0, this.wakeY, 0),
+      this.wakeQuat,
+      this.unitScale,
+    );
+  }
+
+  /** Deterministically advance living motion by `seconds` (fixed 60Hz substeps). For harnesses. */
+  advanceSimulation(seconds: number): void {
+    const steps = Math.max(1, Math.round(seconds * 60));
+    for (let i = 0; i < steps; i++) this.stepMotion(seconds / steps);
+  }
+
   private renderSingleFrame(dt: number): void {
     const paused = this.genome.motion.paused;
-    const energy = 0.12 + this.genome.macro.motionEnergy * 1.6;
 
     // Snappy 60fps GPU spring smoothing for Mutate, Sculpt knobs, Light↔Dark studio swaps, and organic unfurl!
     if (dt > 0) {
@@ -761,32 +804,7 @@ export class HydraEngine {
     }
 
     if (!paused && dt > 0) {
-      const clampedDt = Math.min(dt, 1 / 30);
-      this.simTime += clampedDt;
-      this.uniforms.time.value = this.simTime;
-      this.turnAngle += this.genome.motion.turn * clampedDt * energy;
-
-      const bobY = 0.05 * Math.sin(this.simTime * 0.5);
-      this.bodyEuler.set(
-        0.1 * Math.sin(this.simTime * 0.23),
-        this.turnAngle,
-        0.08 * Math.sin(this.simTime * 0.31),
-      );
-      this.bodyQuat.setFromEuler(this.bodyEuler);
-      this.uniforms.bodyMatrix.value.compose(
-        this.bodyPos.set(0, bobY, 0),
-        this.bodyQuat,
-        this.unitScale,
-      );
-
-      const lag = 1 - Math.exp(-clampedDt / 0.35);
-      this.wakeQuat.slerp(this.bodyQuat, lag);
-      this.wakeY += (bobY - this.wakeY) * lag;
-      this.uniforms.wakeMatrix.value.compose(
-        this.bodyPos.set(0, this.wakeY, 0),
-        this.wakeQuat,
-        this.unitScale,
-      );
+      this.stepMotion(Math.min(dt, 1 / 8));
     }
 
     this.controls.update();
@@ -815,6 +833,10 @@ export class HydraEngine {
         .multiplyScalar(0.007 * hh)
         .applyQuaternion(this.camera.quaternion);
       this.camera.position.add(this.handheldOffset);
+
+      // Slow cinematic push-in breath (macro dolly), restored after render like the handheld shake
+      this.handheldOffset.copy(this.controls.target).sub(this.camera.position);
+      this.camera.position.addScaledVector(this.handheldOffset, 0.045 * hh * Math.sin(this.handheldTime * 0.22));
     }
 
     this.post.updateFocus(this.camera.position.distanceTo(this.controls.target));

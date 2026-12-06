@@ -7,6 +7,28 @@ function colorToVec3(hex: string, target = new THREE.Vector3()): THREE.Vector3 {
   return target.set(c.r, c.g, c.b);
 }
 
+// Calibrated neutral cycloramas used when a preset is viewed outside its "home" studio.
+const NEUTRAL_LIGHT_BACKDROP = { center: '#dfe3e8', edge: '#bcc3cc' } as const;
+const NEUTRAL_DARK_BACKDROP = { center: '#1b1f23', edge: '#08090b' } as const;
+
+function hexLuminance(hex: string): number {
+  const c = new THREE.Color(hex);
+  return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+}
+
+/**
+ * Light <-> Dark is a physical backdrop swap: a preset keeps its own art-directed backdrop
+ * in its home studio and falls back to a calibrated neutral cyclorama in the other one.
+ */
+export function resolveBackdrop(genome: CreatureGenome): { center: string; edge: string } {
+  const wantsLight = genome.lightingMode === 'light_studio';
+  const presetIsLight = hexLuminance(genome.tone.backdropCenter) > 0.35;
+  if (wantsLight === presetIsLight) {
+    return { center: genome.tone.backdropCenter, edge: genome.tone.backdropEdge };
+  }
+  return wantsLight ? NEUTRAL_LIGHT_BACKDROP : NEUTRAL_DARK_BACKDROP;
+}
+
 const _floatU = () => uniform(0);
 const _vec3U = () => uniform(new THREE.Vector3());
 const _mat4U = () => uniform(new THREE.Matrix4());
@@ -128,6 +150,7 @@ export interface HydraUniforms {
   // Motion
   turn: FloatUniform;
   sway: FloatUniform;
+  bodyFlap: FloatUniform;
   wriggle: FloatUniform;
   wave: FloatUniform;
   waveSpeed: FloatUniform;
@@ -270,8 +293,8 @@ export function createHydraUniforms(
     warmTone: uniform(colorToVec3(genome.tone.warmTone)),
     coolTone: uniform(colorToVec3(genome.tone.coolTone)),
     dirtTone: uniform(colorToVec3(genome.tone.dirtTone)),
-    backdropCenter: uniform(colorToVec3(genome.tone.backdropCenter)),
-    backdropEdge: uniform(colorToVec3(genome.tone.backdropEdge)),
+    backdropCenter: uniform(colorToVec3(resolveBackdrop(genome).center)),
+    backdropEdge: uniform(colorToVec3(resolveBackdrop(genome).edge)),
     toneRoot: uniform(genome.tone.toneRoot),
     tonePatches: uniform(genome.tone.tonePatches),
     tonePatchSize: uniform(genome.tone.tonePatchSize),
@@ -289,6 +312,7 @@ export function createHydraUniforms(
 
     turn: uniform(genome.motion.turn),
     sway: uniform(genome.motion.sway),
+    bodyFlap: uniform(genome.motion.flap ?? 0.5),
     wriggle: uniform(genome.motion.wriggle),
     wave: uniform(genome.motion.wave),
     waveSpeed: uniform(genome.motion.waveSpeed),
@@ -402,8 +426,9 @@ export function syncUniformsFromGenome(u: HydraUniforms, genome: CreatureGenome)
   colorToVec3(genome.tone.warmTone, u.warmTone.value);
   colorToVec3(genome.tone.coolTone, u.coolTone.value);
   colorToVec3(genome.tone.dirtTone, u.dirtTone.value);
-  colorToVec3(genome.tone.backdropCenter, u.backdropCenter.value);
-  colorToVec3(genome.tone.backdropEdge, u.backdropEdge.value);
+  const backdrop = resolveBackdrop(genome);
+  colorToVec3(backdrop.center, u.backdropCenter.value);
+  colorToVec3(backdrop.edge, u.backdropEdge.value);
   u.toneRoot.value = genome.tone.toneRoot;
   u.tonePatches.value = genome.tone.tonePatches;
   u.tonePatchSize.value = genome.tone.tonePatchSize;
@@ -421,6 +446,7 @@ export function syncUniformsFromGenome(u: HydraUniforms, genome: CreatureGenome)
 
   u.turn.value = genome.motion.turn;
   u.sway.value = genome.motion.sway;
+  u.bodyFlap.value = genome.motion.flap ?? 0.5;
   u.wriggle.value = genome.motion.wriggle;
   u.wave.value = genome.motion.wave;
   u.waveSpeed.value = genome.motion.waveSpeed;
@@ -553,8 +579,9 @@ export function stepUniformsToward(
   lerpColor(u.warmTone, genome.tone.warmTone, alpha);
   lerpColor(u.coolTone, genome.tone.coolTone, alpha);
   lerpColor(u.dirtTone, genome.tone.dirtTone, alpha);
-  lerpColor(u.backdropCenter, genome.tone.backdropCenter, alpha);
-  lerpColor(u.backdropEdge, genome.tone.backdropEdge, alpha);
+  const backdrop = resolveBackdrop(genome);
+  lerpColor(u.backdropCenter, backdrop.center, alpha);
+  lerpColor(u.backdropEdge, backdrop.edge, alpha);
   lerpScalar(u.toneRoot, genome.tone.toneRoot, alpha);
   lerpScalar(u.tonePatches, genome.tone.tonePatches, alpha);
   lerpScalar(u.tonePatchSize, genome.tone.tonePatchSize, alpha);
@@ -572,6 +599,7 @@ export function stepUniformsToward(
 
   lerpScalar(u.turn, genome.motion.turn, alpha);
   lerpScalar(u.sway, genome.motion.sway, alpha);
+  lerpScalar(u.bodyFlap, genome.motion.flap ?? 0.5, alpha);
   lerpScalar(u.wriggle, genome.motion.wriggle, alpha);
   lerpScalar(u.wave, genome.motion.wave, alpha);
   lerpScalar(u.waveSpeed, genome.motion.waveSpeed, alpha);

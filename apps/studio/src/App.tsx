@@ -185,11 +185,17 @@ export function App() {
         engineRef.current.applyGenome(preset.genome, undefined, { immediate: true });
         await engineRef.current.waitForIdle();
       },
+      setLightingModeSync: async (mode: 'light_studio' | 'abyssal_dark') => {
+        commitPatch({ lightingMode: mode });
+        await new Promise((r) => setTimeout(r, 120));
+        await engineRef.current?.waitForIdle();
+      },
       waitForIdle: () => engineRef.current?.waitForIdle() ?? Promise.resolve(),
       setCameraPreset: (angle: 'front' | 'three_quarter' | 'macro' | 'top' | 'profile') =>
         engineRef.current?.setCameraPreset(angle),
       captureFrame: (angle?: 'front' | 'three_quarter' | 'macro' | 'top' | 'profile') =>
         engineRef.current?.captureFrame({ format: 'png', angle }),
+      advanceSimulation: (seconds: number) => engineRef.current?.advanceSimulation(seconds),
       getCapabilities: () => engineRef.current?.capabilities ?? null,
     };
     (window as unknown as { __HYDRA__?: typeof api }).__HYDRA__ = api;

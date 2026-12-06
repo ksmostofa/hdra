@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ArchetypeSchema,
   CreatureGenomeSchema,
   DEFAULT_PRESET_ID,
   GENOME_SCHEMA_VERSION,
@@ -93,7 +94,7 @@ describe('@hydra/genome schema, presets, and JSON Schema export', () => {
     }
 
     const bundle = getGenomeSchemaBundle();
-    expect(bundle.archetypes).toHaveLength(4);
+    expect(bundle.archetypes).toHaveLength(ArchetypeSchema.options.length);
     expect(bundle.macroDials.length).toBeGreaterThanOrEqual(6);
   });
 });

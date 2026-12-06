@@ -252,6 +252,10 @@ export const MotionSchema = z.object({
   budAxis: z.number().int().min(0).max(3),
   beadWave: z.number().min(0).max(4),
   ribbonSwim: z.number().min(0).max(2),
+  /** Whole-body pitch/roll tumble amount (0 = steady float, 1 = slow rolling swim). */
+  tumble: z.number().min(0).max(1).optional(),
+  /** Body fold / twist / mantle ripple amount (0 = rigid, 1 = strongly flapping wings). */
+  flap: z.number().min(0).max(1).optional(),
 });
 export type MotionParams = z.infer<typeof MotionSchema>;
 
