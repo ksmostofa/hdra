@@ -97,7 +97,8 @@ export class StudioLightingController {
   private readonly hemiLight: THREE.HemisphereLight;
 
   private envTextureNode: ReturnType<typeof pmremTexture> | null = null;
-  private currentEnvTarget: THREE.RenderTarget | null = null;
+  private pmrem: PMREMGenerator | null = null;
+  private readonly envCache = new Map<string, THREE.RenderTarget>();
   private currentKey: string | null = null;
   private loadSeq = 0;
 
@@ -203,53 +204,71 @@ export class StudioLightingController {
     }
   }
 
+  private getPmrem(): PMREMGenerator {
+    if (!this.pmrem) {
+      this.pmrem = new PMREMGenerator(this.renderer);
+    }
+    return this.pmrem;
+  }
+
+  private buildAndCacheProcedural(mode: LightingMode): THREE.RenderTarget {
+    const procKey = `procedural_studio:${mode}`;
+    const existing = this.envCache.get(procKey);
+    if (existing) return existing;
+    const studioScene = buildProceduralStudioScene(mode);
+    const target = this.getPmrem().fromScene(studioScene, 0.02);
+    studioScene.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        obj.geometry.dispose();
+        if (Array.isArray(obj.material)) {
+          obj.material.forEach((m) => m.dispose());
+        } else {
+          obj.material.dispose();
+        }
+      }
+    });
+    this.envCache.set(procKey, target);
+    return target;
+  }
+
+  private bindEnvTexture(target: THREE.RenderTarget): void {
+    if (this.envTextureNode) {
+      this.envTextureNode.value = target.texture;
+    } else {
+      this.envTextureNode = pmremTexture(target.texture);
+      const accentMask = clamp(attribute('tint', 'vec3').x, 0.0, 1.0);
+      const reflScale = mix(
+        this.uniforms.reflections,
+        this.uniforms.accentReflections,
+        accentMask,
+      );
+      this.scene.environmentNode = this.envTextureNode.mul(reflScale);
+    }
+  }
+
   async setEnvironment(hdri: HdriEnvironment, mode: LightingMode): Promise<void> {
-    const key = `${hdri}:${mode}`;
+    const key = hdri === 'procedural_studio' ? `procedural_studio:${mode}` : hdri;
     if (this.currentKey === key) return;
     this.currentKey = key;
     const seq = ++this.loadSeq;
 
-    const pmrem = new PMREMGenerator(this.renderer);
-
-    const applyTarget = (target: THREE.RenderTarget) => {
-      if (seq !== this.loadSeq) {
-        target.dispose();
-        pmrem.dispose();
-        return;
-      }
-      this.currentEnvTarget?.dispose();
-      this.currentEnvTarget = target;
-      pmrem.dispose();
-
-      if (this.envTextureNode) {
-        this.envTextureNode.value = target.texture;
-      } else {
-        this.envTextureNode = pmremTexture(target.texture);
-        const accentMask = clamp(attribute('tint', 'vec3').x, 0.0, 1.0);
-        const reflScale = mix(
-          this.uniforms.reflections,
-          this.uniforms.accentReflections,
-          accentMask,
-        );
-        this.scene.environmentNode = this.envTextureNode.mul(reflScale);
-      }
-    };
+    // 0ms cache hit on preset switch
+    const cached = this.envCache.get(key);
+    if (cached) {
+      this.bindEnvTexture(cached);
+      return;
+    }
 
     if (hdri === 'procedural_studio') {
-      const studioScene = buildProceduralStudioScene(mode);
-      const target = pmrem.fromScene(studioScene, 0.02);
-      studioScene.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
-          obj.geometry.dispose();
-          if (Array.isArray(obj.material)) {
-            obj.material.forEach((m) => m.dispose());
-          } else {
-            obj.material.dispose();
-          }
-        }
-      });
-      applyTarget(target);
+      const target = this.buildAndCacheProcedural(mode);
+      this.bindEnvTexture(target);
       return;
+    }
+
+    // Bind procedural studio synchronously on first frame so scene.environmentNode is
+    // already compiled into every material pipeline (zero shader recompilation when HDRI arrives!)
+    if (!this.envTextureNode) {
+      this.bindEnvTexture(this.buildAndCacheProcedural(mode));
     }
 
     const relativeUrl = HDRI_ASSET_PATHS[hdri];
@@ -257,22 +276,28 @@ export class StudioLightingController {
     try {
       const hdrTex = await this.loader.loadAsync(url);
       hdrTex.mapping = THREE.EquirectangularReflectionMapping;
-      const target = pmrem.fromEquirectangular(hdrTex);
+      const target = this.getPmrem().fromEquirectangular(hdrTex);
       hdrTex.dispose();
-      applyTarget(target);
+      this.envCache.set(key, target);
+      if (seq === this.loadSeq) {
+        this.bindEnvTexture(target);
+      }
     } catch {
-      // Graceful fallback to procedural studio softbox if HDRI is unreachable
-      const studioScene = buildProceduralStudioScene(mode);
-      const target = pmrem.fromScene(studioScene, 0.02);
-      applyTarget(target);
+      if (seq === this.loadSeq) {
+        this.bindEnvTexture(this.buildAndCacheProcedural(mode));
+      }
     }
   }
 
   dispose(): void {
     this.loadSeq++;
     this.scene.environmentNode = null;
-    this.currentEnvTarget?.dispose();
-    this.currentEnvTarget = null;
+    for (const target of this.envCache.values()) {
+      target.dispose();
+    }
+    this.envCache.clear();
+    this.pmrem?.dispose();
+    this.pmrem = null;
     this.envTextureNode = null;
     this.backdropMesh.geometry.dispose();
     this.backdropMat.dispose();

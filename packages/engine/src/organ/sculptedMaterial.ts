@@ -1,5 +1,8 @@
+import * as THREE from 'three';
 import { MeshSSSNodeMaterial } from 'three/webgpu';
 import {
+  Fn,
+  If,
   abs,
   atan,
   attribute,
@@ -20,6 +23,7 @@ import {
   smoothstep,
   sqrt,
   transformNormalToView,
+  vec2,
   vec3,
   vec4,
 } from 'three/tsl';
@@ -58,8 +62,6 @@ function motionScale(u: HydraUniforms): any {
  * fluid inertia as the wave propagates outward to the edges.
  */
 function livingDeform(u: HydraUniforms, p: any): any {
-  const isCup = smoothstep(4.5, 4.9, u.archetypeIndex); // 0 = saddle disc cloth wave, 1 = Di-Octo kinetic cup
-  const e = motionScale(u).mul(u.bodyFlap.mul(1.85));
   const t = u.time;
   const r2 = p.x.mul(p.x).add(p.z.mul(p.z));
   const r = sqrt(r2.add(0.0001));
@@ -67,23 +69,31 @@ function livingDeform(u: HydraUniforms, p: any): any {
   const radDirX: any = p.x.div(r);
   const radDirZ: any = p.z.div(r);
 
-  // 1) Saddle Disc: center-driven cloth wave (center leads, outer rim lags in radial phase & billows inward!)
-  const wavePhase = t.mul(1.65).sub(r.mul(1.95));
-  const clothY = sin(wavePhase).mul(float(0.11).add(pow(r, 1.35).mul(0.19)));
-  const rimFlutter = sin(t.mul(2.15).sub(r.mul(2.6)).add(az.mul(2.0)))
-    .mul(clamp(r2, 0.0, 1.5))
-    .mul(0.032);
-  const saddleLift: any = clothY.add(rimFlutter).mul(e);
-  const saddleRadial: any = pow(r, 1.25).mul(abs(sin(wavePhase))).mul(-0.085).mul(e);
+  const shiftData = Fn(() => {
+    const out = vec2(0.0, 0.0).toVar(); // x = lift, y = radialShift
+    If(u.archetypeIndex.greaterThan(4.5), () => {
+      // Coral Velvet Cup: Anthony Howe Di-Octo kinetic aperture wave
+      const cupE = motionScale(u).mul(float(0.85).add(u.bodyFlap.mul(0.8)));
+      const diOctoPhase = t.mul(1.55).sub(az.mul(2.0));
+      out.x.assign(cos(diOctoPhase).mul(r).mul(0.13).mul(cupE));
+      out.y.assign(sin(diOctoPhase).mul(r).mul(0.11).mul(cupE));
+    }).Else(() => {
+      // Saddle Disc: center-driven cloth wave
+      const e = motionScale(u).mul(u.bodyFlap.mul(1.85));
+      const wavePhase = t.mul(1.65).sub(r.mul(1.95));
+      const sinWave = sin(wavePhase);
+      const clothY = sinWave.mul(float(0.11).add(pow(r, 1.35).mul(0.19)));
+      const rimFlutter = sin(t.mul(2.15).sub(r.mul(2.6)).add(az.mul(2.0)))
+        .mul(clamp(r2, 0.0, 1.5))
+        .mul(0.032);
+      out.x.assign(clothY.add(rimFlutter).mul(e));
+      out.y.assign(pow(r, 1.25).mul(abs(sinWave)).mul(-0.085).mul(e));
+    });
+    return out;
+  })().toConst();
 
-  // 2) Coral Velvet Cup: Anthony Howe Di-Octo kinetic aperture wave (chasing azimuthal torus-breathing ring!)
-  const cupE = motionScale(u).mul(float(0.85).add(u.bodyFlap.mul(0.8)));
-  const diOctoPhase = t.mul(1.55).sub(az.mul(2.0));
-  const cupLift: any = cos(diOctoPhase).mul(r).mul(0.13).mul(cupE);
-  const cupRadial: any = sin(diOctoPhase).mul(r).mul(0.11).mul(cupE);
-
-  const lift: any = mix(saddleLift, cupLift, isCup);
-  const radialShift: any = mix(saddleRadial, cupRadial, isCup);
+  const lift = shiftData.x;
+  const radialShift = shiftData.y;
   const swell = sin(t.mul(0.65).sub(r.mul(1.4))).mul(0.015).mul(motionScale(u));
   return p
     .add(vec3(radDirX.mul(radialShift), lift, radDirZ.mul(radialShift)))
@@ -149,12 +159,12 @@ export function createOrganDomeMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
   const unfurl = staggeredUnfurl(u, seed);
 
   // Transform root & frame by the living (undulating) body
-  const rootLocal = livingDeform(u, posRad.xyz);
-  const rootWorld = u.bodyMatrix.mul(vec4(rootLocal, 1.0)).xyz;
-  const outward = normalize(u.bodyMatrix.mul(vec4(normAo.xyz, 0.0)).xyz);
+  const rootLocal = livingDeform(u, posRad.xyz).toConst();
+  const rootWorld = u.bodyMatrix.mul(vec4(rootLocal, 1.0)).xyz.toConst();
+  const outward = normalize(u.bodyMatrix.mul(vec4(normAo.xyz, 0.0)).xyz).toConst();
   const flowW = normalize(u.bodyMatrix.mul(vec4(flowMix.xyz, 0.0)).xyz);
-  const sideA = normalize(flowW.sub(outward.mul(dot(flowW, outward))));
-  const sideB = cross(outward, sideA);
+  const sideA = normalize(flowW.sub(outward.mul(dot(flowW, outward)))).toConst();
+  const sideB = cross(outward, sideA).toConst();
 
   // Organic micro-breathing sway along surface normal
   const energy = motionScale(u);
@@ -261,12 +271,12 @@ export function createOrganFuzzMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
   const seed = bentSeed.w;
   const unfurl = staggeredUnfurl(u, seed);
 
-  const rootLocal = livingDeform(u, posRad.xyz);
-  const rootWorld = u.bodyMatrix.mul(vec4(rootLocal, 1.0)).xyz;
-  const outward = normalize(u.bodyMatrix.mul(vec4(normAo.xyz, 0.0)).xyz);
+  const rootLocal = livingDeform(u, posRad.xyz).toConst();
+  const rootWorld = u.bodyMatrix.mul(vec4(rootLocal, 1.0)).xyz.toConst();
+  const outward = normalize(u.bodyMatrix.mul(vec4(normAo.xyz, 0.0)).xyz).toConst();
   const flowW = normalize(u.bodyMatrix.mul(vec4(flowMix.xyz, 0.0)).xyz);
-  const sideA = normalize(flowW.sub(outward.mul(dot(flowW, outward))));
-  const sideB = cross(outward, sideA);
+  const sideA = normalize(flowW.sub(outward.mul(dot(flowW, outward)))).toConst();
+  const sideB = cross(outward, sideA).toConst();
 
   const unitScale = mix(float(0.72), float(1.42), clamp(u.beadSize.div(3.0), 0.0, 1.0));
   const domeR = posRad.w.mul(unitScale).mul(unfurl);
@@ -337,6 +347,7 @@ export function createOrganFuzzMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
   mat.thicknessAmbientNode = float(0.28);
   mat.thicknessAttenuationNode = float(1.2);
 
+  mat.side = THREE.DoubleSide;
   mat.positionNode = pos;
   const vNorm = hairAim.toVarying();
   mat.normalNode = transformNormalToView(vNorm);
@@ -360,43 +371,41 @@ export function createOrganFingerMaterial(u: HydraUniforms): MeshSSSNodeMaterial
   const seed = bentSeed.w;
   const unfurl = staggeredUnfurl(u, seed);
 
-  const rootLocal = livingDeform(u, posRad.xyz);
-  const rootWorld = u.bodyMatrix.mul(vec4(rootLocal, 1.0)).xyz;
-  const outward = normalize(u.bodyMatrix.mul(vec4(normAo.xyz, 0.0)).xyz);
+  const rootLocal = livingDeform(u, posRad.xyz).toConst();
+  const rootWorld = u.bodyMatrix.mul(vec4(rootLocal, 1.0)).xyz.toConst();
+  const outward = normalize(u.bodyMatrix.mul(vec4(normAo.xyz, 0.0)).xyz).toConst();
   const flowW = normalize(u.bodyMatrix.mul(vec4(flowMix.xyz, 0.0)).xyz);
-  const flowOrtho = normalize(flowW.sub(outward.mul(dot(flowW, outward))));
-  const sideDir = normalize(cross(outward, flowOrtho));
+  const flowOrtho = normalize(flowW.sub(outward.mul(dot(flowW, outward)))).toConst();
+  const sideDir = normalize(cross(outward, flowOrtho)).toConst();
 
   const t = positionGeometry.y; // [0..1] root to rounded fingertip
   const reachScale = mix(float(0.68), float(1.38), clamp(u.forkSpread.div(1.2), 0.0, 1.0));
   const lenMult = mix(float(9.8), float(8.8), isCup);
-  const fingerLen = posRad.w.mul(lenMult).mul(reachScale).mul(unfurl);
+  const fingerLen = posRad.w.mul(lenMult).mul(reachScale).mul(unfurl).toConst();
   const baseRadius = posRad.w
     .mul(mix(float(0.86), float(1.16), seed))
     .mul(float(0.25).add(unfurl.mul(0.75)));
 
-  // Living current:
-  // - Saddle Disc: travelling lateral ripple across the amber rim palisade
-  // - Coral Velvet Cup: Anthony Howe Di-Octo kinetic sculpture vortex (phase-shifted azimuthal eversion wave!)
-  const energy = motionScale(u);
-  const swayAmt = fingerLen.mul(float(0.3).add(u.sway.mul(0.5))).mul(energy);
+  // Living current (pinned with toConst so evalCurve(t) & evalCurve(t+0.03) share all instance constants!)
+  const energy = motionScale(u).toConst();
+  const swayAmt = fingerLen.mul(float(0.3).add(u.sway.mul(0.5))).mul(energy).toConst();
   const ripple = u.time.mul(1.35).sub(rootLocal.x.mul(2.4)).sub(rootLocal.z.mul(1.3));
-  const wavePhase = ripple.add(seed.mul(1.9));
+  const wavePhase = ripple.add(seed.mul(1.9)).toConst();
   const cupAz = atan(rootLocal.z, rootLocal.x);
   const cupR = sqrt(rootLocal.x.mul(rootLocal.x).add(rootLocal.z.mul(rootLocal.z)).add(0.0001));
-  const diOctoPhase = u.time.mul(2.05).sub(cupAz.mul(3.0)).sub(cupR.mul(1.4));
+  const diOctoPhase = u.time.mul(2.05).sub(cupAz.mul(3.0)).sub(cupR.mul(1.4)).toConst();
 
   const swaySide = mix(
     sin(wavePhase).mul(swayAmt).mul(0.55),
     sin(diOctoPhase).mul(fingerLen.mul(0.62)).mul(energy),
     isCup,
-  );
+  ).toConst();
   const swayArch = mix(
     cos(wavePhase.mul(0.83).add(0.7)).mul(swayAmt).mul(0.4),
     cos(diOctoPhase).mul(fingerLen.mul(0.68)).mul(energy),
     isCup,
-  );
-  const drag = wakeDrag(u, rootLocal, rootWorld, fingerLen.mul(0.45));
+  ).toConst();
+  const drag = wakeDrag(u, rootLocal, rootWorld, fingerLen.mul(0.45)).toConst();
 
   // Target 1/2: crisp hugging outward comb;
   // Target 6L: Anthony Howe Di-Octo harmonic kinetic coral petals blooming & everting radially around the rim!

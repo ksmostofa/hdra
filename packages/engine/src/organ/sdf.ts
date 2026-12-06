@@ -66,7 +66,10 @@ export function sdSphere(
   cz: number,
   r: number,
 ): number {
-  return Math.hypot(x - cx, y - cy, z - cz) - r;
+  const dx = x - cx;
+  const dy = y - cy;
+  const dz = z - cz;
+  return Math.sqrt(dx * dx + dy * dy + dz * dz) - r;
 }
 
 export function sdEllipsoid(
@@ -77,8 +80,14 @@ export function sdEllipsoid(
   ry: number,
   rz: number,
 ): number {
-  const k0 = Math.hypot(x / rx, y / ry, z / rz);
-  const k1 = Math.hypot(x / (rx * rx), y / (ry * ry), z / (rz * rz));
+  const x0 = x / rx;
+  const y0 = y / ry;
+  const z0 = z / rz;
+  const k0 = Math.sqrt(x0 * x0 + y0 * y0 + z0 * z0);
+  const x1 = x0 / rx;
+  const y1 = y0 / ry;
+  const z1 = z0 / rz;
+  const k1 = Math.sqrt(x1 * x1 + y1 * y1 + z1 * z1);
   return k1 > 1e-6 ? (k0 * (k0 - 1.0)) / k1 : -Math.min(rx, ry, rz);
 }
 
@@ -102,7 +111,10 @@ export function sdCapsule(
   const baz = bz - az;
   const denom = bax * bax + bay * bay + baz * baz;
   const h = denom > 1e-8 ? Math.max(0, Math.min(1, (pax * bax + pay * bay + paz * baz) / denom)) : 0;
-  return Math.hypot(pax - bax * h, pay - bay * h, paz - baz * h) - r;
+  const dx = pax - bax * h;
+  const dy = pay - bay * h;
+  const dz = paz - baz * h;
+  return Math.sqrt(dx * dx + dy * dy + dz * dz) - r;
 }
 
 /**

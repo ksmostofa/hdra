@@ -70,7 +70,7 @@ export function getLodProfile(tier: GpuTier): LodProfile {
         radiusCompensation: 1.0,
         maxBeads: 60_000,
         maxBeadIterations: 380_000,
-        tentacleSegments: [20, 32],
+        tentacleSegments: [14, 22],
         beadSegments: [8, 5],
         maxDpr: 2.0,
         enableDof: true,
@@ -95,15 +95,29 @@ export function resolveRequestedBackend(
 export async function detectWebGpuSupport(): Promise<boolean> {
   if (typeof navigator === 'undefined') return false;
   const nav = navigator as Navigator & {
-    gpu?: { requestAdapter: () => Promise<unknown | null> };
+    gpu?: { requestAdapter: (opts?: { powerPreference?: string }) => Promise<unknown | null> };
   };
   if (!nav.gpu) return false;
   try {
-    const adapter = await nav.gpu.requestAdapter();
+    const adapter = await nav.gpu.requestAdapter({ powerPreference: 'high-performance' });
     return adapter !== null;
   } catch {
     return false;
   }
+}
+
+/**
+ * Predicts the likely LOD profile synchronously before GPU init completes so geometry
+ * worker generation can overlap with WebGPU/WebGL2 initialization on cold start.
+ */
+export function predictInitialLod(): LodProfile {
+  const isBrowser = typeof window !== 'undefined' && typeof navigator !== 'undefined';
+  const qualityParam = isBrowser
+    ? new URLSearchParams(window.location.search).get('quality')?.toLowerCase()
+    : null;
+  if (qualityParam === 'medium') return getLodProfile('medium');
+  if (qualityParam === 'mobile') return getLodProfile('mobile');
+  return getLodProfile('high');
 }
 
 export function probeCapabilities(backend: RendererBackendKind): RendererCapabilities {
@@ -121,7 +135,7 @@ export function probeCapabilities(backend: RendererBackendKind): RendererCapabil
   if (typeof document !== 'undefined') {
     try {
       const probeCanvas = document.createElement('canvas');
-      const gl = probeCanvas.getContext('webgl2');
+      const gl = probeCanvas.getContext('webgl2', { powerPreference: 'high-performance' });
       if (gl) {
         if (backend === 'webgl2') {
           halfFloatColorBuffer = Boolean(
@@ -154,10 +168,12 @@ export function probeCapabilities(backend: RendererBackendKind): RendererCapabil
   let gpuTier: GpuTier = 'high';
   if (forceMedium) {
     gpuTier = 'medium';
+  } else if (qualityParam === 'mobile') {
+    gpuTier = 'mobile';
   } else if (!forceUltra) {
-    if (isSoftwareRenderer || isMobileUa || maxTextureSize <= 2048) {
+    if (isSoftwareRenderer || maxTextureSize <= 2048) {
       gpuTier = 'mobile';
-    } else if (backend === 'webgl2' && (!halfFloatColorBuffer || cores <= 4)) {
+    } else if (!isMobileUa && backend === 'webgl2' && (!halfFloatColorBuffer || cores <= 4)) {
       gpuTier = 'medium';
     }
   }
