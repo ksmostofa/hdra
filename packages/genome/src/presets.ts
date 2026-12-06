@@ -1353,7 +1353,7 @@ export const SPECIES_PRESETS: readonly SpeciesPreset[] = [
   ),
 ] as const;
 
-export const DEFAULT_PRESET_ID = 'abyssal-organism';
+export const DEFAULT_PRESET_ID = 'chlorophyll-hydra';
 
 export function getPresetById(id: string): SpeciesPreset | undefined {
   return SPECIES_PRESETS.find((preset) => preset.id === id);

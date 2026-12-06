@@ -467,6 +467,11 @@ export class HydraEngine {
     };
   }
 
+  /** Restart the staggered organic grow-in (used when the site intro hands off to the specimen). */
+  playIntroUnfurl(): void {
+    this.uniforms.morphProgress.value = 0.0;
+  }
+
   async waitForIdle(): Promise<void> {
     // Loop until both any debounced timer and the newest in-flight worker build have completed
     while (this.rebuildTimer || this.isRebuilding) {

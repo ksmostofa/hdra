@@ -52,6 +52,10 @@ const HARMONIOUS_PALETTES: readonly {
   { body: '#2c5be0', accent: '#f5b77a', secondary: '#7098ff', root: '#122059', warm: '#f09e68' },
 ];
 
+function dismissIntro(): void {
+  (window as unknown as { hydraIntroDismiss?: () => void }).hydraIntroDismiss?.();
+}
+
 export function App() {
   const [session, setSession] = useState(() => createGenomeSession(resolveInitialGenome()));
   const { genome, past, future } = session;
@@ -125,10 +129,17 @@ export function App() {
         created = engine;
         engineRef.current = engine;
         setEngineError(null);
+        // Hand off from the inline HTML intro: wait for the first specimen, then grow it in as the intro dissolves
+        void engine.waitForIdle().then(() => {
+          if (cancelled) return;
+          engine.playIntroUnfurl();
+          dismissIntro();
+        });
       })
       .catch((err) => {
         if (!cancelled) {
           setEngineError(err instanceof Error ? err.message : String(err));
+          dismissIntro();
         }
       });
 

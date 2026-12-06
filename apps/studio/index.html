@@ -1,13 +1,56 @@
 <!doctype html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="description" content="Hydra — Realtime procedural creature machine built with Three.js + TSL." />
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='10' fill='%23e8432a'/%3E%3C/svg%3E" />
-    <title>Hydra — Procedural Creature Machine</title>
+    <title>hdra — living procedural specimens</title>
+    <meta name="description" content="hdra is a real-time procedural specimen studio: living, breathing macro creatures grown in your browser with Three.js, WebGPU and TSL. Orbit, mutate and sculpt them live." />
+    <meta name="author" content="Khondokar Sadid Mostofa" />
+    <meta name="theme-color" content="#000000" />
+    <meta name="color-scheme" content="dark light" />
+    <link rel="canonical" href="%VITE_SITE_URL%/" />
+
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/site.webmanifest" />
+    <link rel="preload" href="/coral-growth.png" as="image" fetchpriority="high" />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="hdra" />
+    <meta property="og:title" content="hdra — living procedural specimens" />
+    <meta property="og:description" content="Living macro creatures grown in real time in your browser. Orbit, mutate and sculpt them live." />
+    <meta property="og:url" content="%VITE_SITE_URL%/" />
+    <meta property="og:image" content="%VITE_SITE_URL%/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="The hdra coral mark, wordmark and the line: Grow, mutate and sculpt living 3D creatures in your browser." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="hdra — living procedural specimens" />
+    <meta name="twitter:description" content="Living macro creatures grown in real time in your browser." />
+    <meta name="twitter:image" content="%VITE_SITE_URL%/og.png" />
+
+    <script type="application/ld+json">
+      {"@context":"https://schema.org","@type":"WebApplication","name":"hdra","url":"%VITE_SITE_URL%/","applicationCategory":"DesignApplication","operatingSystem":"Any (WebGPU or WebGL2 browser)","description":"Real-time procedural specimen studio built with Three.js, WebGPU and TSL.","author":{"@type":"Person","name":"Khondokar Sadid Mostofa","url":"https://mostofa.dev"}}
+    </script>
+
+    <style>
+      html,body{background:#000;margin:0}
+      #hydra-intro{position:fixed;inset:0;z-index:100;display:grid;place-items:center;background:#000;color:#fff;font-family:"Public Sans",ui-sans-serif,system-ui,sans-serif;transition:opacity .45s cubic-bezier(.4,0,.2,1) .12s,visibility 0s linear .6s}
+      .hi-stack{display:flex;flex-direction:column;align-items:center;transition:transform .55s cubic-bezier(.34,1.56,.64,1),opacity .35s ease .15s,filter .35s ease .15s}
+      #hi-canvas{width:152px;height:152px;display:block;transform-origin:50% 95%}
+      #hydra-intro.hi-out{opacity:0;visibility:hidden;pointer-events:none}
+      #hydra-intro.hi-out .hi-stack{transform:scale(1.35);opacity:0;filter:blur(6px)}
+    </style>
   </head>
   <body>
+    <div id="hydra-intro" role="status" aria-live="polite" aria-label="Loading hdra">
+      <div class="hi-stack">
+        <canvas id="hi-canvas" aria-hidden="true"></canvas>
+      </div>
+    </div>
+    <noscript><p style="position:fixed;inset:auto 0 24px;text-align:center;color:#fff;font:14px system-ui;z-index:101">hdra grows its creatures with JavaScript and WebGPU/WebGL2 — please enable JavaScript.</p></noscript>
+    <script src="/coral-intro.js"></script>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
