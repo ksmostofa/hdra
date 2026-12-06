@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.turbo/
+.vite/
+.wrangler/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+
+# Downloaded reference videos/bundles stay local, out of git history
+references/
