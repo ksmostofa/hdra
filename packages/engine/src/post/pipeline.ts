@@ -1,7 +1,5 @@
 import * as THREE from 'three';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
-import { denoise } from 'three/addons/tsl/display/DenoiseNode.js';
-import { dof } from 'three/addons/tsl/display/DepthOfFieldNode.js';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
 import { RenderPipeline, type WebGPURenderer } from 'three/webgpu';
 import {
@@ -18,6 +16,7 @@ import {
   renderOutput,
   screenCoordinate,
   screenUV,
+  select,
   sin,
   smoothstep,
   vec2,
@@ -26,6 +25,8 @@ import {
 } from 'three/tsl';
 import type { LodProfile } from '../capabilities.js';
 import type { HydraUniforms } from '../uniforms.js';
+import { fastAoDenoise } from './fastAoDenoise.js';
+import { fastDof } from './fastDof.js';
 
 export interface HydraPostPipeline {
   render(): void;
@@ -35,9 +36,9 @@ export interface HydraPostPipeline {
 
 /**
  * Filmic macro photography post-processing graph:
- * Scene Pass -> Half-Res GTAO + Denoise (physical crevice occlusion on WebGPU & WebGL2) ->
- * Adaptive Macro DoF -> Subtle Bloom -> Filmic Color Grade ->
- * Optical Vignette -> Micro Film Grain -> Ordered Dithering (zero banding).
+ * Scene Pass -> Conditional Half-Res GTAO + Fast Bilateral Denoise ->
+ * Early-Out Half-Res Macro DoF (fused composite) -> Conditional Bloom (0 passes when strength === 0) ->
+ * Filmic Color Grade -> Optical Vignette -> Micro Film Grain -> Ordered Dithering.
  */
 export function createPostPipeline(
   renderer: WebGPURenderer,
@@ -46,50 +47,93 @@ export function createPostPipeline(
   uniforms: HydraUniforms,
   lod: LodProfile,
 ): HydraPostPipeline {
-  const scenePass = pass(scene, camera);
+  // On high-PPI Retina/mobile screens (DPR >= 1.75), 2x2 pixel density already provides crisp supersampling;
+  // on 1x-1.5x WebGL2 desktops, 2x MSAA halves HalfFloat RGBA16F resolve bandwidth while preserving crisp edges;
+  // on 1x-1.5x WebGPU desktops, keep full 4x MSAA (WebGPU requires 1 or 4 samples).
+  const skipRedundantMsaa = renderer.getPixelRatio() >= 1.75;
+  const isWebGLBackend = Boolean((renderer as any).backend?.isWebGLBackend);
+  const scenePass = skipRedundantMsaa
+    ? pass(scene, camera, { samples: 0 })
+    : isWebGLBackend
+      ? pass(scene, camera, { samples: 2 })
+      : pass(scene, camera);
   const sceneColor = scenePass.getTextureNode('output');
   const sceneDepth = scenePass.getTextureNode('depth');
   const viewZ = scenePass.getViewZNode();
 
   let working: any = sceneColor;
+  let aoFactorNode: any = null;
 
   if (lod.enableDof) {
-    // Half-res Ground-Truth Ambient Occlusion + edge-preserving denoise (WebGPU + WebGL2!)
-    // Modulated cleanly by uniforms.gtaoStrength (0.0 for pure Theo glass; 0.78 for sculpted matte organs)
-    const aoPass = ao(sceneDepth, null as any, camera);
+    // Half-res Ground-Truth Ambient Occlusion + fast half-res depth-aware bilateral denoise.
+    // Completely bypassed (0 GPU passes) whenever uniforms.gtaoStrength <= 0.001!
+    const aoPass: any = ao(sceneDepth, null as any, camera);
     aoPass.resolutionScale = 0.5;
     aoPass.radius.value = 0.24;
     aoPass.thickness.value = 0.9;
     aoPass.scale.value = 1.15;
-    aoPass.samples.value = 12;
+    aoPass.samples.value = 6;
 
-    const denoisedAo: any = denoise(aoPass.getTextureNode(), sceneDepth, null as any, camera);
-    const aoFactor = mix(float(1.0), clamp(denoisedAo.r, 0.15, 1.0), uniforms.gtaoStrength);
-    working = vec4(working.rgb.mul(aoFactor), working.a);
+    const origAoUpdate = aoPass.updateBefore.bind(aoPass);
+    aoPass.updateBefore = (frame: any) => {
+      if (uniforms.gtaoStrength.value <= 0.001) return;
+      origAoUpdate(frame);
+    };
 
-    working = dof(
-      working,
+    const denoisedAo: any = fastAoDenoise(
+      aoPass.getTextureNode(),
+      sceneDepth,
+      camera,
+      uniforms.gtaoStrength,
+    );
+    aoFactorNode = select(
+      uniforms.gtaoStrength.greaterThan(0.001),
+      mix(float(1.0), clamp(denoisedAo.r, 0.15, 1.0), uniforms.gtaoStrength),
+      float(1.0),
+    );
+
+    // Half-res prefiltered bokeh (14 bilinear taps = 56 effective full-res pixels, L2-cache-hot)
+    // + fused composite directly into the final grading pass.
+    working = fastDof(
+      sceneColor,
       viewZ,
       uniforms.focusDistance,
       uniforms.focusDepth,
       uniforms.blur,
+      14,
+      4,
     );
   }
 
+  if (aoFactorNode) {
+    working = vec4(working.rgb.mul(aoFactorNode), working.a);
+  }
+
   if (lod.enableBloom) {
-    const bloomNode = bloom(
+    // Bypass all 12 bloom render passes completely whenever bloomStrength === 0 (all 10 default presets)
+    const bloomNode: any = bloom(
       working,
       uniforms.bloomStrength,
       uniforms.bloomSpread,
       uniforms.bloomThreshold,
     );
-    working = working.add(bloomNode);
+    const origBloomUpdate = bloomNode.updateBefore.bind(bloomNode);
+    bloomNode.updateBefore = (frame: any) => {
+      if (uniforms.bloomStrength.value <= 0.0005) return;
+      origBloomUpdate(frame);
+    };
+    const gatedBloom = select(
+      uniforms.bloomStrength.greaterThan(0.0005),
+      bloomNode,
+      vec4(0.0, 0.0, 0.0, 0.0),
+    );
+    working = working.add(gatedBloom);
   }
 
   // Tone-mapped sRGB output followed by subtle photographic grading
   const gradedInput = renderOutput(working);
 
-  // Exposure + warmth/tint white balance + S-curve contrast + saturation (exact Theo parity)
+  // Exposure + warmth/tint white balance + S-curve contrast + saturation
   let rgb: any = gradedInput.rgb.mul(pow(float(2.0), uniforms.exposure));
   rgb = rgb.mul(
     vec3(

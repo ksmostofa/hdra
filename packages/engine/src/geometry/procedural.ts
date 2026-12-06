@@ -165,36 +165,76 @@ class InstanceBuilder {
 }
 
 class SpatialHashGrid {
-  private readonly cellSize: number;
-  private readonly cells = new Map<number, number[]>();
+  private readonly invCellSize: number;
+  private readonly minDistSq: number;
+  private readonly tableMask: number;
+  private readonly head: Int32Array;
+  private next: Int32Array;
+  private keys: Int32Array;
+  private coords: Float32Array;
+  private count = 0;
 
-  constructor(cellSize: number) {
-    this.cellSize = Math.max(cellSize, 1e-4);
+  constructor(cellSize: number, initialCapacity = 4096) {
+    const cs = Math.max(cellSize, 1e-4);
+    this.invCellSize = 1 / cs;
+    this.minDistSq = cs * cs;
+    let tableSize = 16384;
+    while (tableSize < initialCapacity * 2 && tableSize < 131072) tableSize <<= 1;
+    this.tableMask = tableSize - 1;
+    this.head = new Int32Array(tableSize);
+    this.head.fill(-1);
+    const cap = Math.max(256, initialCapacity);
+    this.next = new Int32Array(cap);
+    this.keys = new Int32Array(cap);
+    this.coords = new Float32Array(cap * 3);
   }
 
-  private coord(v: number): number {
-    return Math.floor(v / this.cellSize) + 512;
+  private hash(x: number, y: number, z: number): number {
+    return (Math.imul(x, 73856093) ^ Math.imul(y, 19349663) ^ Math.imul(z, 83492791)) & this.tableMask;
   }
 
-  private key(x: number, y: number, z: number): number {
-    return x + 1024 * (y + 1024 * z);
+  private packKey(x: number, y: number, z: number): number {
+    return ((x & 0x3ff) << 20) | ((y & 0x3ff) << 10) | (z & 0x3ff);
   }
 
   hasRoomAt(p: THREE.Vector3): boolean {
-    const cx = this.coord(p.x);
-    const cy = this.coord(p.y);
-    const cz = this.coord(p.z);
-    const minDistSq = this.cellSize * this.cellSize;
+    const px = p.x;
+    const py = p.y;
+    const pz = p.z;
+    const inv = this.invCellSize;
+    const cx = Math.floor(px * inv) + 512;
+    const cy = Math.floor(py * inv) + 512;
+    const cz = Math.floor(pz * inv) + 512;
+    const minDistSq = this.minDistSq;
+    const head = this.head;
+    const next = this.next;
+    const keys = this.keys;
+    const coords = this.coords;
+    const mask = this.tableMask;
+
     for (let dx = -1; dx <= 1; dx++) {
+      const gx = cx + dx;
+      const hx = Math.imul(gx, 73856093);
+      const kx = (gx & 0x3ff) << 20;
       for (let dy = -1; dy <= 1; dy++) {
+        const gy = cy + dy;
+        const hxy = hx ^ Math.imul(gy, 19349663);
+        const kxy = kx | ((gy & 0x3ff) << 10);
         for (let dz = -1; dz <= 1; dz++) {
-          const bucket = this.cells.get(this.key(cx + dx, cy + dy, cz + dz));
-          if (!bucket) continue;
-          for (let i = 0; i < bucket.length; i += 3) {
-            const ox = bucket[i]! - p.x;
-            const oy = bucket[i + 1]! - p.y;
-            const oz = bucket[i + 2]! - p.z;
-            if (ox * ox + oy * oy + oz * oz < minDistSq) return false;
+          const gz = cz + dz;
+          const bucket = (hxy ^ Math.imul(gz, 83492791)) & mask;
+          let idx = head[bucket]!;
+          if (idx === -1) continue;
+          const k = kxy | (gz & 0x3ff);
+          while (idx !== -1) {
+            if (keys[idx] === k) {
+              const i3 = idx * 3;
+              const ox = coords[i3]! - px;
+              const oy = coords[i3 + 1]! - py;
+              const oz = coords[i3 + 2]! - pz;
+              if (ox * ox + oy * oy + oz * oz < minDistSq) return false;
+            }
+            idx = next[idx]!;
           }
         }
       }
@@ -203,45 +243,95 @@ class SpatialHashGrid {
   }
 
   add(p: THREE.Vector3): void {
-    const k = this.key(this.coord(p.x), this.coord(p.y), this.coord(p.z));
-    const bucket = this.cells.get(k);
-    if (bucket) {
-      bucket.push(p.x, p.y, p.z);
-    } else {
-      this.cells.set(k, [p.x, p.y, p.z]);
+    const idx = this.count++;
+    if (idx >= this.next.length) {
+      const nextCap = this.next.length * 2;
+      const newNext = new Int32Array(nextCap);
+      newNext.set(this.next);
+      this.next = newNext;
+      const newKeys = new Int32Array(nextCap);
+      newKeys.set(this.keys);
+      this.keys = newKeys;
+      const newCoords = new Float32Array(nextCap * 3);
+      newCoords.set(this.coords);
+      this.coords = newCoords;
     }
+    const cx = Math.floor(p.x * this.invCellSize) + 512;
+    const cy = Math.floor(p.y * this.invCellSize) + 512;
+    const cz = Math.floor(p.z * this.invCellSize) + 512;
+    const bucket = this.hash(cx, cy, cz);
+    this.keys[idx] = this.packKey(cx, cy, cz);
+    const i3 = idx * 3;
+    this.coords[i3] = p.x;
+    this.coords[i3 + 1] = p.y;
+    this.coords[i3 + 2] = p.z;
+    this.next[idx] = this.head[bucket]!;
+    this.head[bucket] = idx;
   }
 }
 
 function buildTuftDensityQuery(stems: THREE.Vector3[]): (p: THREE.Vector3) => number {
+  if (stems.length === 0) return () => 0;
   const radius = 0.14;
-  const grid = new Map<number, THREE.Vector3[]>();
-  const coord = (v: number) => Math.floor(v / radius) + 512;
-  const key = (x: number, y: number, z: number) => x + 1024 * (y + 1024 * z);
+  const invR = 1 / radius;
+  const radiusSq = radius * radius;
+  const tableMask = 8191;
+  const head = new Int32Array(tableMask + 1);
+  head.fill(-1);
+  const next = new Int32Array(stems.length);
+  const keys = new Int32Array(stems.length);
+  const coords = new Float32Array(stems.length * 3);
 
-  for (const s of stems) {
-    const k = key(coord(s.x), coord(s.y), coord(s.z));
-    const arr = grid.get(k);
-    if (arr) arr.push(s);
-    else grid.set(k, [s]);
+  for (let i = 0; i < stems.length; i++) {
+    const s = stems[i]!;
+    const cx = Math.floor(s.x * invR) + 512;
+    const cy = Math.floor(s.y * invR) + 512;
+    const cz = Math.floor(s.z * invR) + 512;
+    const bucket =
+      (Math.imul(cx, 73856093) ^ Math.imul(cy, 19349663) ^ Math.imul(cz, 83492791)) & tableMask;
+    keys[i] = ((cx & 0x3ff) << 20) | ((cy & 0x3ff) << 10) | (cz & 0x3ff);
+    coords[i * 3] = s.x;
+    coords[i * 3 + 1] = s.y;
+    coords[i * 3 + 2] = s.z;
+    next[i] = head[bucket]!;
+    head[bucket] = i;
   }
 
   return (p: THREE.Vector3) => {
     let acc = 0;
-    const cx = coord(p.x);
-    const cy = coord(p.y);
-    const cz = coord(p.z);
+    const px = p.x;
+    const py = p.y;
+    const pz = p.z;
+    const cx = Math.floor(px * invR) + 512;
+    const cy = Math.floor(py * invR) + 512;
+    const cz = Math.floor(pz * invR) + 512;
     for (let dx = -1; dx <= 1; dx++) {
+      const gx = cx + dx;
+      const hx = Math.imul(gx, 73856093);
+      const kx = (gx & 0x3ff) << 20;
       for (let dy = -1; dy <= 1; dy++) {
+        const gy = cy + dy;
+        const hxy = hx ^ Math.imul(gy, 19349663);
+        const kxy = kx | ((gy & 0x3ff) << 10);
         for (let dz = -1; dz <= 1; dz++) {
-          const arr = grid.get(key(cx + dx, cy + dy, cz + dz));
-          if (!arr) continue;
-          for (const s of arr) {
-            const d = p.distanceTo(s);
-            if (d < radius) {
-              const t = 1 - d / radius;
-              acc += t * t;
+          const gz = cz + dz;
+          const bucket = (hxy ^ Math.imul(gz, 83492791)) & tableMask;
+          let idx = head[bucket]!;
+          if (idx === -1) continue;
+          const k = kxy | (gz & 0x3ff);
+          while (idx !== -1) {
+            if (keys[idx] === k) {
+              const i3 = idx * 3;
+              const ox = px - coords[i3]!;
+              const oy = py - coords[i3 + 1]!;
+              const oz = pz - coords[i3 + 2]!;
+              const dSq = ox * ox + oy * oy + oz * oz;
+              if (dSq < radiusSq) {
+                const t = 1 - Math.sqrt(dSq) * invR;
+                acc += t * t;
+              }
             }
+            idx = next[idx]!;
           }
         }
       }
@@ -469,6 +559,24 @@ function buildBuddingColony(
   }
   const tmpDiff = new THREE.Vector3();
 
+  const nodeCount = nodes.length;
+  const nodeCX = new Float64Array(nodeCount);
+  const nodeCY = new Float64Array(nodeCount);
+  const nodeCZ = new Float64Array(nodeCount);
+  const nodeR = new Float64Array(nodeCount);
+  const nodeRSq = new Float64Array(nodeCount);
+  const nodeCutSq = new Float64Array(nodeCount);
+  for (let i = 0; i < nodeCount; i++) {
+    const n = nodes[i]!;
+    nodeCX[i] = n.centre.x;
+    nodeCY[i] = n.centre.y;
+    nodeCZ[i] = n.centre.z;
+    nodeR[i] = n.radius;
+    nodeRSq[i] = n.radius * n.radius;
+    const cut = n.radius + 0.72;
+    nodeCutSq[i] = cut * cut;
+  }
+
   const sampler: SurfaceSampler = (sRng, out) => {
     for (let tries = 0; tries < 24; tries++) {
       const pick = sRng.next() * totalWeight;
@@ -476,41 +584,54 @@ function buildBuddingColony(
       while (idx < cumWeights.length - 1 && cumWeights[idx]! < pick) idx++;
       const node = nodes[idx]!;
       const [sx, sy, sz] = sRng.unitSphere();
-      out.pos.set(
-        node.centre.x + sx * node.radius,
-        node.centre.y + sy * node.radius,
-        node.centre.z + sz * node.radius,
-      );
+      const px = nodeCX[idx]! + sx * nodeR[idx]!;
+      const py = nodeCY[idx]! + sy * nodeR[idx]!;
+      const pz = nodeCZ[idx]! + sz * nodeR[idx]!;
 
       let insideOther = false;
       let seamDist = Infinity;
-      for (const other of nodes) {
-        if (other === node) continue;
-        const d = out.pos.distanceTo(other.centre) - other.radius;
-        if (d < 0) {
+      for (let j = 0; j < nodeCount; j++) {
+        if (j === idx) continue;
+        const dx = px - nodeCX[j]!;
+        const dy = py - nodeCY[j]!;
+        const dz = pz - nodeCZ[j]!;
+        const dSq = dx * dx + dy * dy + dz * dz;
+        if (dSq < nodeRSq[j]!) {
           insideOther = true;
           break;
         }
+        const d = Math.sqrt(dSq) - nodeR[j]!;
         if (d < seamDist) seamDist = d;
       }
       if (insideOther) continue;
 
-      out.normal.set(0, 0, 0);
-      for (const other of nodes) {
-        tmpDiff.subVectors(out.pos, other.centre);
-        const dist = Math.max(tmpDiff.length() - other.radius, 0);
-        tmpDiff.normalize();
-        out.normal.addScaledVector(tmpDiff, Math.exp(-dist / 0.12));
+      out.pos.set(px, py, pz);
+      let nx = 0;
+      let ny = 0;
+      let nz = 0;
+      for (let j = 0; j < nodeCount; j++) {
+        const dx = px - nodeCX[j]!;
+        const dy = py - nodeCY[j]!;
+        const dz = pz - nodeCZ[j]!;
+        const dSq = dx * dx + dy * dy + dz * dz;
+        if (dSq > nodeCutSq[j]!) continue;
+        const len = Math.sqrt(dSq);
+        if (len < 1e-8) continue;
+        const dist = Math.max(len - nodeR[j]!, 0);
+        const w = Math.exp(-dist * (1 / 0.12)) / len;
+        nx += dx * w;
+        ny += dy * w;
+        nz += dz * w;
       }
-      out.normal.normalize();
+      out.normal.set(nx, ny, nz).normalize();
       out.centre.copy(node.centre);
       out.axis.copy(node.axis);
       out.accent = node.paleBeads ? 0 : 1;
 
       const angle = tmpDiff.subVectors(out.pos, node.centre).angleTo(node.axis);
       const jitter =
-        Math.sin(out.pos.x * 7.1 + out.pos.z * 4.3) *
-        Math.sin(out.pos.y * 8.7 - out.pos.z * 5.9 + out.pos.x * 3.0) *
+        Math.sin(px * 7.1 + pz * 4.3) *
+        Math.sin(py * 8.7 - pz * 5.9 + px * 3.0) *
         0.3;
       out.isCrown = angle + jitter < anatomy.crown;
       out.seamDist = seamDist;
@@ -1520,7 +1641,7 @@ function generateBeads(
 
   const rng = createRng(deriveSeed(genome.seed, 'beads'));
   const spacing = appendages.beadSpacing * lod.radiusCompensation;
-  const grid = new SpatialHashGrid(spacing);
+  const grid = new SpatialHashGrid(spacing, Math.min(lod.maxBeads, 40_000));
   const builder = new InstanceBuilder(lod.maxBeads);
 
   const sample: SurfaceSample = {
@@ -1533,10 +1654,17 @@ function generateBeads(
     seamDist: 1,
   };
 
+  let consecutiveMisses = 0;
+  const maxConsecutiveMisses = 8000;
+
   for (let i = 0; i < lod.maxBeadIterations && builder.count < lod.maxBeads; i++) {
     if (!sampler(rng, sample)) continue;
     sample.pos.addScaledVector(sample.normal, rng.next() * appendages.beadScatter);
-    if (!grid.hasRoomAt(sample.pos)) continue;
+    if (!grid.hasRoomAt(sample.pos)) {
+      if (++consecutiveMisses >= maxConsecutiveMisses && builder.count > 2000) break;
+      continue;
+    }
+    consecutiveMisses = 0;
 
     grid.add(sample.pos);
     const size = rng.range(0.0075, 0.009) * 2 * lod.radiusCompensation;

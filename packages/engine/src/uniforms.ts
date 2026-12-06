@@ -2,9 +2,11 @@ import type { CreatureGenome } from '@hydra/genome';
 import * as THREE from 'three';
 import { uniform } from 'three/tsl';
 
+const _tmpColor = new THREE.Color();
+
 function colorToVec3(hex: string, target = new THREE.Vector3()): THREE.Vector3 {
-  const c = new THREE.Color(hex);
-  return target.set(c.r, c.g, c.b);
+  _tmpColor.set(hex);
+  return target.set(_tmpColor.r, _tmpColor.g, _tmpColor.b);
 }
 
 // Calibrated neutral cycloramas used when a preset is viewed outside its "home" studio.
@@ -12,8 +14,8 @@ const NEUTRAL_LIGHT_BACKDROP = { center: '#dfe3e8', edge: '#bcc3cc' } as const;
 const NEUTRAL_DARK_BACKDROP = { center: '#1b1f23', edge: '#08090b' } as const;
 
 function hexLuminance(hex: string): number {
-  const c = new THREE.Color(hex);
-  return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+  _tmpColor.set(hex);
+  return 0.2126 * _tmpColor.r + 0.7152 * _tmpColor.g + 0.0722 * _tmpColor.b;
 }
 
 /**
@@ -161,6 +163,9 @@ export interface HydraUniforms {
   waveFade: FloatUniform;
   waveFrom: FloatUniform;
   waveTilt: FloatUniform;
+  waveHeading: Vec3Uniform;
+  waveRise: Vec3Uniform;
+  waveHinge: Vec3Uniform;
   budWave: FloatUniform;
   budAxis: FloatUniform;
   beadWave: FloatUniform;
@@ -323,6 +328,9 @@ export function createHydraUniforms(
     waveFade: uniform(genome.motion.waveFade),
     waveFrom: uniform(genome.motion.waveFrom),
     waveTilt: uniform(genome.motion.waveTilt),
+    waveHeading: uniform(new THREE.Vector3(1, 0, 0)),
+    waveRise: uniform(new THREE.Vector3(0, 1, 0)),
+    waveHinge: uniform(new THREE.Vector3(0, 0, -1)),
     budWave: uniform(genome.motion.budWave),
     budAxis: uniform(genome.motion.budAxis),
     beadWave: uniform(genome.motion.beadWave),
@@ -457,6 +465,7 @@ export function syncUniformsFromGenome(u: HydraUniforms, genome: CreatureGenome)
   u.waveFade.value = genome.motion.waveFade;
   u.waveFrom.value = genome.motion.waveFrom;
   u.waveTilt.value = genome.motion.waveTilt;
+  updateWaveBasis(u);
   u.budWave.value = genome.motion.budWave;
   u.budAxis.value = genome.motion.budAxis;
   u.beadWave.value = genome.motion.beadWave;
@@ -480,6 +489,19 @@ export function syncUniformsFromGenome(u: HydraUniforms, genome: CreatureGenome)
 }
 
 const _tmpVec = new THREE.Vector3();
+const DEG2RAD = Math.PI / 180;
+
+function updateWaveBasis(u: HydraUniforms): void {
+  const az = u.waveFrom.value * DEG2RAD;
+  const tilt = u.waveTilt.value * DEG2RAD;
+  const ca = Math.cos(az);
+  const sa = Math.sin(az);
+  const ct = Math.cos(tilt);
+  const st = Math.sin(tilt);
+  u.waveHeading.value.set(ct * ca, st, ct * sa);
+  u.waveRise.value.set(-st * ca, ct, -st * sa);
+  u.waveHinge.value.set(sa, 0, -ca);
+}
 
 function lerpScalar(u: FloatUniform, target: number, alpha: number): void {
   const diff = target - u.value;
@@ -610,6 +632,7 @@ export function stepUniformsToward(
   lerpScalar(u.waveFade, genome.motion.waveFade, alpha);
   lerpScalar(u.waveFrom, genome.motion.waveFrom, alpha);
   lerpScalar(u.waveTilt, genome.motion.waveTilt, alpha);
+  updateWaveBasis(u);
   lerpScalar(u.budWave, genome.motion.budWave, alpha);
   u.budAxis.value = genome.motion.budAxis;
   lerpScalar(u.beadWave, genome.motion.beadWave, alpha);

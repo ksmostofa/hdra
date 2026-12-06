@@ -15,7 +15,12 @@ import {
   type LightingMode,
   type SurfaceModules,
 } from '@hydra/genome';
-import { HydraEngine, type HydraEngineStats } from '@hydra/engine';
+import {
+  HydraEngine,
+  persistQualityPreference,
+  type GpuTier,
+  type HydraEngineStats,
+} from '@hydra/engine';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 function resolveInitialGenome(): CreatureGenome {
@@ -25,6 +30,14 @@ function resolveInitialGenome(): CreatureGenome {
   }
   return getDefaultPreset().genome;
 }
+
+const QUALITY_OPTIONS: ReadonlyArray<{ tier: GpuTier; label: string; hint: string }> = [
+  { tier: 'high', label: 'Ultra', hint: 'Full detail, depth of field, bloom, up to 2x pixel density' },
+  { tier: 'medium', label: 'Balanced', hint: 'Lighter geometry, keeps depth of field and bloom' },
+  { tier: 'mobile', label: 'Fast', hint: 'Lightest geometry, no depth of field or bloom' },
+];
+
+const QUALITY_LABEL: Record<GpuTier, string> = { high: 'Ultra', medium: 'Balanced', mobile: 'Fast' };
 
 const ARCHETYPE_SHORT: Record<CreatureArchetype, string> = {
   budding_colony: 'colony',
@@ -237,6 +250,7 @@ export function App() {
       captureFrame: (angle?: 'front' | 'three_quarter' | 'macro' | 'top' | 'profile') =>
         engineRef.current?.captureFrame({ format: 'png', angle }),
       advanceSimulation: (seconds: number) => engineRef.current?.advanceSimulation(seconds),
+      setQualityTier: (tier: GpuTier) => engineRef.current?.setQualityTier(tier),
       getCapabilities: () => engineRef.current?.capabilities ?? null,
     };
     (window as unknown as { __HYDRA__?: typeof api }).__HYDRA__ = api;
@@ -438,12 +452,12 @@ export function App() {
     <main className="relative h-full w-full overflow-hidden select-none">
       <canvas
         ref={canvasRef}
-        className="block h-full w-full cursor-grab active:cursor-grabbing"
+        className="block h-full w-full touch-none cursor-grab active:cursor-grabbing"
       />
 
       {engineError && (
         <div
-          className="hydra-glass fixed top-4 left-1/2 -translate-x-1/2 rounded-xl px-4 py-2 text-xs"
+          className="hydra-glass fixed top-[max(1rem,env(safe-area-inset-top))] left-1/2 max-w-[calc(100vw-2rem)] -translate-x-1/2 rounded-xl px-4 py-2 text-xs"
           style={{ color: 'var(--accent)' }}
         >
           Renderer error: {engineError}
@@ -452,33 +466,34 @@ export function App() {
 
       {/* Quiet top-left specimen whisper — zero visual clutter */}
       {!hideUi && (
-      <header className="pointer-events-none fixed top-5 left-5 flex items-center gap-2.5 text-xs">
+      <header className="pointer-events-none fixed top-[max(1rem,env(safe-area-inset-top))] left-[max(1rem,env(safe-area-inset-left))] flex max-w-[calc(100vw-2rem)] items-center gap-2 text-xs sm:top-5 sm:left-5 sm:gap-2.5">
         <span
           role="img"
           aria-label="hdra"
-          className="inline-block h-[18px] w-[18px] transition-colors"
+          className="inline-block h-[18px] w-[18px] shrink-0 transition-colors"
           style={{
             backgroundColor: stats?.rebuilding ? 'var(--accent)' : 'var(--ink)',
             WebkitMask: 'url(/logo.png) center / contain no-repeat',
             mask: 'url(/logo.png) center / contain no-repeat',
           }}
         />
-        <span className="font-medium tracking-[-0.01em]" style={{ color: 'var(--ink)' }}>
+        <span className="truncate font-medium tracking-[-0.01em]" style={{ color: 'var(--ink)' }}>
           {genome.name}
         </span>
         {stats && (
-          <span className="mono text-[11px] opacity-65" style={{ color: 'var(--foreground)' }}>
+          <span className="mono shrink-0 text-[11px] opacity-65" style={{ color: 'var(--foreground)' }}>
             {stats.backend === 'webgpu' ? 'GPU' : 'GL2'} · {stats.fps}
+            {stats.gpuTier !== 'high' ? ` · ${QUALITY_LABEL[stats.gpuTier]}` : ''}
           </span>
         )}
       </header>
       )}
 
-      {/* Tier 2: Sculpt Drawer — calm, restrained, high-impact controls */}
+      {/* Tier 2: Sculpt Drawer — calm right tray on desktop, smooth non-overlapping bottom sheet on phones */}
       {!hideUi && drawerOpen && (
         <aside
           aria-label="Sculpt controls"
-          className="hydra-glass fixed top-4 right-4 bottom-20 z-20 flex w-[276px] flex-col gap-5 overflow-y-auto rounded-2xl p-4 text-xs"
+          className="hydra-glass hydra-sheet fixed right-3 bottom-[calc(4.5rem+env(safe-area-inset-bottom))] left-3 z-20 flex max-h-[50dvh] flex-col gap-4 overflow-y-auto overscroll-contain rounded-2xl p-4 text-xs sm:top-4 sm:right-4 sm:bottom-20 sm:left-auto sm:max-h-none sm:w-[276px] sm:gap-5"
         >
           <div className="flex items-center justify-between">
             <span className="font-medium tracking-[-0.01em]" style={{ color: 'var(--ink)' }}>
@@ -523,6 +538,40 @@ export function App() {
               </button>
             </div>
           </div>
+
+          {/* Render Quality */}
+          {stats && (
+            <section className="flex flex-col gap-2">
+              <span className="text-[11px] font-medium" style={{ color: 'var(--foreground)' }}>
+                Render Quality
+              </span>
+              <div role="radiogroup" aria-label="Render quality" className="grid grid-cols-3 gap-1.5">
+                {QUALITY_OPTIONS.map((item) => {
+                  const active = stats.gpuTier === item.tier;
+                  return (
+                    <button
+                      key={item.tier}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      title={item.hint}
+                      onClick={() => {
+                        persistQualityPreference(item.tier);
+                        engineRef.current?.setQualityTier(item.tier);
+                      }}
+                      className="cursor-pointer rounded-lg px-2 py-1.5 text-center text-[11px] font-medium transition-colors"
+                      style={{
+                        background: active ? 'var(--ink)' : 'var(--surface)',
+                        color: active ? 'var(--background)' : 'var(--ink)',
+                      }}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
 
           {/* Body Plan */}
           <section className="flex flex-col gap-2">
@@ -703,17 +752,17 @@ export function App() {
         </aside>
       )}
 
-      {/* Tier 1: Quiet Floating Micro-Dock with Custom Species Popover (Zero Native <select>!) */}
+      {/* Tier 1: Quiet Floating Micro-Dock with Custom Species Popover (Responsive across phones, tablets & desktop) */}
       {!hideUi && (
       <div
         ref={menuRef}
-        className="fixed bottom-5 left-1/2 z-20 -translate-x-1/2"
+        className="pointer-events-none fixed inset-x-2 bottom-[max(0.875rem,env(safe-area-inset-bottom))] z-20 flex flex-col items-center sm:inset-x-auto sm:bottom-5 sm:left-1/2 sm:-translate-x-1/2"
       >
         {presetMenuOpen && (
           <div
             role="listbox"
             aria-label="Species specimens"
-            className="hydra-glass absolute bottom-12 left-0 mb-1 w-72 overflow-hidden rounded-2xl p-1.5"
+            className="hydra-glass hydra-sheet pointer-events-auto absolute bottom-full left-1/2 mb-2 max-h-[55dvh] w-[min(18rem,calc(100vw-24px))] -translate-x-1/2 overflow-y-auto overscroll-contain rounded-2xl p-1.5 sm:left-0 sm:w-72 sm:translate-x-0"
           >
             {SPECIES_PRESETS.map((preset) => {
               const active = genome.presetId === preset.id;
@@ -770,13 +819,19 @@ export function App() {
 
         <nav
           aria-label="Specimen controls"
-          className="hydra-dock flex items-center gap-0.5 p-1 text-xs"
+          className="hydra-dock no-scrollbar pointer-events-auto flex max-w-full items-center gap-0.5 overflow-x-auto p-1 text-xs whitespace-nowrap"
         >
           <button
             type="button"
             aria-expanded={presetMenuOpen}
-            onClick={() => setPresetMenuOpen((o) => !o)}
-            className="hydra-btn flex cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 font-medium"
+            aria-label={`Select species: ${genome.name}`}
+            onClick={() => {
+              setPresetMenuOpen((o) => {
+                if (!o) setDrawerOpen(false);
+                return !o;
+              });
+            }}
+            className="hydra-btn flex min-w-0 shrink cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1.5 font-medium sm:shrink-0 sm:gap-2 sm:px-3"
             style={{ color: 'var(--ink)' }}
           >
             <span
@@ -786,13 +841,13 @@ export function App() {
                 boxShadow: 'inset 0 0 0 1px var(--border-strong)',
               }}
             />
-            <span className="max-w-40 truncate tracking-[-0.01em]">{genome.name}</span>
+            <span className="hidden max-w-40 truncate tracking-[-0.01em] sm:inline">{genome.name}</span>
             <svg
               width="10"
               height="10"
               viewBox="0 0 10 10"
               fill="none"
-              className="opacity-55 transition-transform"
+              className="shrink-0 opacity-55 transition-transform"
               style={{ transform: presetMenuOpen ? 'rotate(180deg)' : 'none' }}
             >
               <path
@@ -805,13 +860,13 @@ export function App() {
             </svg>
           </button>
 
-          <span className="mx-0.5 h-3.5 w-px" style={{ backgroundColor: 'var(--border-strong)' }} />
+          <span className="mx-0.5 h-3.5 w-px shrink-0" style={{ backgroundColor: 'var(--border-strong)' }} />
 
           <button
             type="button"
             onClick={handleMutate}
             title="Snappy live GPU metamorphosis"
-            className="hydra-btn cursor-pointer rounded-full px-2.5 py-1.5 font-medium"
+            className="hydra-btn shrink-0 cursor-pointer rounded-full px-2 py-1.5 font-medium sm:px-2.5"
             style={{ color: 'var(--ink)' }}
           >
             Morph
@@ -821,7 +876,7 @@ export function App() {
             type="button"
             onClick={handleEvolve}
             title="Grow a new structural seed"
-            className="hydra-btn cursor-pointer rounded-full px-2.5 py-1.5 font-medium"
+            className="hydra-btn shrink-0 cursor-pointer rounded-full px-2 py-1.5 font-medium sm:px-2.5"
           >
             Evolve
           </button>
@@ -829,23 +884,46 @@ export function App() {
           <button
             type="button"
             onClick={toggleLightingMode}
-            className="hydra-btn cursor-pointer rounded-full px-2.5 py-1.5 font-medium"
+            aria-label={genome.lightingMode === 'light_studio' ? 'Switch to Abyss dark studio' : 'Switch to Light studio'}
+            title={genome.lightingMode === 'light_studio' ? 'Light studio' : 'Abyss dark studio'}
+            className="hydra-btn flex shrink-0 cursor-pointer items-center justify-center rounded-full px-2 py-1.5 font-medium sm:px-2.5"
           >
-            {genome.lightingMode === 'light_studio' ? 'Light' : 'Abyss'}
+            <span className="hidden sm:inline">{genome.lightingMode === 'light_studio' ? 'Light' : 'Abyss'}</span>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" className="sm:hidden" aria-hidden="true">
+              {genome.lightingMode === 'light_studio' ? (
+                <path d="M8 2.25V3.5M8 12.5V13.75M3.93 3.93L4.82 4.82M11.18 11.18L12.07 12.07M2.25 8H3.5M12.5 8H13.75M3.93 12.07L4.82 11.18M11.18 4.82L12.07 3.93M10.75 8A2.75 2.75 0 1 1 5.25 8A2.75 2.75 0 0 1 10.75 8Z" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+              ) : (
+                <path d="M12.8 9.85A5.25 5.25 0 0 1 6.15 3.2A5.25 5.25 0 1 0 12.8 9.85Z" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" />
+              )}
+            </svg>
           </button>
 
           <button
             type="button"
             onClick={() => commitPatch({ motion: { paused: !genome.motion.paused } })}
-            className="hydra-btn cursor-pointer rounded-full px-2.5 py-1.5 font-medium"
+            aria-label={genome.motion.paused ? 'Play animation' : 'Pause animation'}
+            title={genome.motion.paused ? 'Play' : 'Pause'}
+            className="hydra-btn flex shrink-0 cursor-pointer items-center justify-center rounded-full px-2 py-1.5 font-medium sm:px-2.5"
           >
-            {genome.motion.paused ? 'Play' : 'Pause'}
+            <span className="hidden sm:inline">{genome.motion.paused ? 'Play' : 'Pause'}</span>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" className="sm:hidden" aria-hidden="true">
+              {genome.motion.paused ? (
+                <path d="M5 3.5L12.5 8L5 12.5V3.5Z" fill="currentColor" />
+              ) : (
+                <path d="M5.25 3.75V12.25M10.75 3.75V12.25" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+              )}
+            </svg>
           </button>
 
           <button
             type="button"
-            onClick={() => setDrawerOpen((o) => !o)}
-            className="cursor-pointer rounded-full px-3 py-1.5 font-medium transition-colors"
+            onClick={() => {
+              setDrawerOpen((o) => {
+                if (!o) setPresetMenuOpen(false);
+                return !o;
+              });
+            }}
+            className="shrink-0 cursor-pointer rounded-full px-2.5 py-1.5 font-medium transition-colors sm:px-3"
             style={{
               background: drawerOpen ? 'var(--ink)' : 'transparent',
               color: drawerOpen ? 'var(--background)' : 'var(--ink)',
@@ -857,9 +935,14 @@ export function App() {
           <button
             type="button"
             onClick={handleExportPng}
-            className="hydra-btn cursor-pointer rounded-full px-2.5 py-1.5 font-medium"
+            aria-label="Export PNG"
+            title="Export PNG"
+            className="hydra-btn flex shrink-0 cursor-pointer items-center justify-center rounded-full px-2 py-1.5 font-medium sm:px-2.5"
           >
-            PNG
+            <span className="hidden sm:inline">PNG</span>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" className="sm:hidden" aria-hidden="true">
+              <path d="M8 2.75V10.25M8 10.25L5.25 7.5M8 10.25L10.75 7.5M3.25 12.75H12.75" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
           </button>
         </nav>
       </div>

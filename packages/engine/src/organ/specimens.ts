@@ -44,7 +44,9 @@ function createVelvetSaddleDiscSpec(seed: number): OrganBodySpec {
     const rimWave =
       Math.sin(ang * 3 + seed * 0.7) * 0.048 +
       Math.cos(ang * 5 - seed * 1.1) * 0.022;
-    const rHoriz = Math.hypot(x * 0.9, z * 1.1);
+    const hx = x * 0.9;
+    const hz = z * 1.1;
+    const rHoriz = Math.sqrt(hx * hx + hz * hz);
     const effectiveR = R + rimWave;
 
     const normR = Math.min(1.0, rHoriz / Math.max(effectiveR, 0.2));
@@ -56,7 +58,7 @@ function createVelvetSaddleDiscSpec(seed: number): OrganBodySpec {
     const rimRadius = 0.13;
     const qx = Math.max(0, rHoriz - (effectiveR - rimRadius));
     const qy = Math.max(0, Math.abs(localY - midY) - Math.max(0.02, halfThick - rimRadius));
-    const dDisc = Math.hypot(qx, qy) - rimRadius;
+    const dDisc = Math.sqrt(qx * qx + qy * qy) - rimRadius;
 
     const undul = organicUndulation(x * 1.15, y * 1.15, z * 1.15, seed) * 0.028;
     return dDisc + undul;
@@ -68,14 +70,16 @@ function createVelvetSaddleDiscSpec(seed: number): OrganBodySpec {
     resolution: 40,
     sdf,
     evalZones(p, n, out) {
-      const rHoriz = Math.hypot(p.x * 0.92, p.z * 1.08);
+      const px92 = p.x * 0.92;
+      const pz108 = p.z * 1.08;
+      const rHoriz = Math.sqrt(px92 * px92 + pz108 * pz108);
       // rimDist = 1 strictly along the outer saddle lip, 0 at center belly/scoop
       out.rimDist = Math.max(0, Math.min(1, (rHoriz - 0.58) / 0.48));
       out.crestBelly = Math.max(-1, Math.min(1, n.y));
       out.height = Math.max(0, Math.min(1, (p.y + 0.65) / 1.25));
       out.localRadius = 0.92;
       // Clean outward radial tangent so amber rim fingers arch outward & over in parallel rows!
-      const radLen = Math.hypot(p.x, p.z) || 1;
+      const radLen = Math.sqrt(p.x * p.x + p.z * p.z) || 1;
       out.flow.set(p.x / radLen, 0.15, p.z / radLen);
     },
   };
@@ -130,7 +134,7 @@ function createCoralVelvetCupSpec(seed: number): OrganBodySpec {
       const [lx, ly, lz] = toLocal(p.x, p.y, p.z);
       const [nlx, nly, nlz] = toLocal(n.x, n.y, n.z);
       const rimH = rimHeightAt(lx, lz);
-      const rRad = Math.hypot(lx, lz) || 1;
+      const rRad = Math.sqrt(lx * lx + lz * lz) || 1;
       // Positive on exterior shell, negative on interior bowl wall!
       const radialSign = (lx * nlx + lz * nlz) / rRad;
 

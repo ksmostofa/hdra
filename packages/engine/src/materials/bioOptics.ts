@@ -1,10 +1,17 @@
 import * as THREE from 'three';
 import { MeshSSSNodeMaterial } from 'three/webgpu';
 import {
+  Discard,
   Fn,
+  If,
   abs,
   atan,
   attribute,
+  cameraFar,
+  cameraNear,
+  cameraPosition,
+  cameraViewMatrix,
+  cameraWorldMatrix,
   clamp,
   cos,
   cross,
@@ -19,6 +26,7 @@ import {
   max,
   min,
   mix,
+  mx_noise_float,
   mx_noise_vec3,
   normalGeometry,
   normalView,
@@ -35,23 +43,28 @@ import {
   vec2,
   vec3,
   vec4,
+  viewZToPerspectiveDepth,
   viewportMipTexture,
 } from 'three/tsl';
 import type { HydraUniforms } from '../uniforms.js';
 
 const NORM_RADIUS = 1.1;
-const DEG2RAD = Math.PI / 180;
 
 /**
- * Rodrigues' rotation around unit axis `axis` by angle `angle` (radians).
+ * Rodrigues' rotation around unit axis `axis` given precomputed `c = cos(angle), s = sin(angle)`.
  */
-function rotateAroundAxis(v: any, axis: any, angle: any): any {
-  const c = cos(angle);
-  const s = sin(angle);
+function rotateAroundAxisCS(v: any, axis: any, c: any, s: any): any {
   return v
     .mul(c)
     .add(cross(axis, v).mul(s))
     .add(axis.mul(dot(axis, v)).mul(c.oneMinus()));
+}
+
+/**
+ * Fast exact rotation around Y axis (0, 1, 0) given precomputed `c = cos(angle), s = sin(angle)`.
+ */
+function rotateAroundYCS(v: any, c: any, s: any): any {
+  return vec3(v.x.mul(c).add(v.z.mul(s)), v.y, v.z.mul(c).sub(v.x.mul(s)));
 }
 
 /**
@@ -68,15 +81,9 @@ function multiBounceAO(ao: any, albedo: any): any {
  * Travelling fluid-wave field driving living biological undulation across all archetypes.
  */
 function createWaveField(u: HydraUniforms, worldPos: any) {
-  const az = u.waveFrom.mul(DEG2RAD);
-  const tilt = u.waveTilt.mul(DEG2RAD);
-  const heading = vec3(cos(tilt).mul(cos(az)), sin(tilt), cos(tilt).mul(sin(az)));
-  const rise = vec3(
-    sin(tilt).negate().mul(cos(az)),
-    cos(tilt),
-    sin(tilt).negate().mul(sin(az)),
-  );
-  const hinge = vec3(sin(az), 0.0, cos(az).negate());
+  const heading = u.waveHeading;
+  const rise = u.waveRise;
+  const hinge = u.waveHinge;
   const progress = clamp(dot(worldPos, heading).div(NORM_RADIUS * 2.0).add(0.5), 0.0, 1.0);
   // Centered at 1.0 around macroMotionEnergy = 0.55 for exact baseline parity
   const energy = mix(float(0.12), float(1.72), u.macroMotionEnergy);
@@ -94,11 +101,19 @@ function createWaveField(u: HydraUniforms, worldPos: any) {
       const frac = fract(cycle);
       const accent = (c: any) =>
         mix(float(1.0), u.waveAccent.oneMinus(), fract(floor(c).mul(0.5)).mul(2.0));
-      const smoothAlong = sin(frac.mul(Math.PI * 2.0));
-      const punchAlong = sin(frac.mul(Math.PI * 2.0 * 1.5)).mul(exp(frac.mul(-5.0)));
+      const ang = frac.mul(Math.PI * 2.0);
+      const smoothAlong = sin(ang);
+      const alongWave = Fn(() => {
+        const res = smoothAlong.toVar();
+        If(u.wavePunch.greaterThan(0.001), () => {
+          const punchAlong = sin(frac.mul(Math.PI * 2.0 * 1.5)).mul(exp(frac.mul(-5.0)));
+          res.assign(mix(smoothAlong, punchAlong, u.wavePunch));
+        });
+        return res;
+      })();
       return {
-        along: mix(smoothAlong, punchAlong, u.wavePunch).mul(amp).mul(accent(cycle)),
-        up: cos(frac.mul(Math.PI * 2.0))
+        along: alongWave.mul(amp).mul(accent(cycle)),
+        up: cos(ang)
           .mul(u.wavePunch.oneMinus())
           .mul(amp)
           .mul(accent(cycle.sub(0.25)))
@@ -110,74 +125,80 @@ function createWaveField(u: HydraUniforms, worldPos: any) {
 
 /**
  * Per-bud / per-point kinematic wave deformation matching Theo's baseline + ribbon swim.
+ * Uses uniform-coherent branching so inactive axes execute zero rotations / trig / wave evaluations.
  */
 function createBodyMotion(u: HydraUniforms, worldPos: any) {
   const wf = createWaveField(u, worldPos);
   const k = wf.knock(float(0.0));
   const radial = smoothstep(NORM_RADIUS * 0.15, NORM_RADIUS, length(worldPos)).mul(u.budWave);
-  const upAxis = vec3(0.0, 1.0, 0.0);
-  const axisMask = (idx: number) => clamp(abs(u.budAxis.sub(idx)).oneMinus(), 0.0, 1.0);
 
-  const rHinge = k.along.mul(radial).mul(axisMask(0));
-  const rRise = k.up.mul(2.0).mul(radial).mul(axisMask(0));
-  const rUp = k.along.mul(radial).mul(axisMask(2));
-  const rHead = k.along.mul(radial).mul(axisMask(3));
-
-  const spinGlobal = (v: any) =>
-    rotateAroundAxis(
-      rotateAroundAxis(
-        rotateAroundAxis(rotateAroundAxis(v, wf.hinge, rHinge), wf.rise, rRise),
-        upAxis,
-        rUp,
-      ),
-      wf.heading,
-      rHead,
-    );
-
-  const budCentreWorld = u.bodyMatrix.mul(vec4(attribute('budCentre', 'vec3'), 1.0)).xyz;
-  const budAxisWorld = u.bodyMatrix.mul(vec4(attribute('budAxis', 'vec3'), 0.0)).xyz;
-  const localSpin = createWaveField(u, budCentreWorld)
-    .knock(float(0.0))
-    .along.mul(u.budWave)
-    .mul(2.0)
-    .mul(axisMask(1));
+  const applySpin = (v: any, isPoint: boolean) =>
+    Fn(() => {
+      const out = v.toVar();
+      If(u.budWave.greaterThan(0.0001), () => {
+        If(u.budAxis.greaterThan(1.5).and(u.budAxis.lessThan(2.5)), () => {
+          const rUp = k.along.mul(radial);
+          out.assign(rotateAroundYCS(out, cos(rUp), sin(rUp)));
+        })
+          .ElseIf(u.budAxis.lessThan(0.5), () => {
+            const rHinge = k.along.mul(radial);
+            const rRise = k.up.mul(2.0).mul(radial);
+            const tmp = rotateAroundAxisCS(out, wf.hinge, cos(rHinge), sin(rHinge));
+            out.assign(rotateAroundAxisCS(tmp, wf.rise, cos(rRise), sin(rRise)));
+          })
+          .ElseIf(u.budAxis.lessThan(1.5), () => {
+            const budCentreWorld = u.bodyMatrix.mul(vec4(attribute('budCentre', 'vec3'), 1.0)).xyz;
+            const budAxisWorld = u.bodyMatrix.mul(vec4(attribute('budAxis', 'vec3'), 0.0)).xyz;
+            const localSpin = createWaveField(u, budCentreWorld)
+              .knock(float(0.0))
+              .along.mul(u.budWave)
+              .mul(2.0);
+            const cL = cos(localSpin);
+            const sL = sin(localSpin);
+            if (isPoint) {
+              out.assign(
+                budCentreWorld.add(rotateAroundAxisCS(out.sub(budCentreWorld), budAxisWorld, cL, sL)),
+              );
+            } else {
+              out.assign(rotateAroundAxisCS(out, budAxisWorld, cL, sL));
+            }
+          })
+          .Else(() => {
+            const rHead = k.along.mul(radial);
+            out.assign(rotateAroundAxisCS(out, wf.heading, cos(rHead), sin(rHead)));
+          });
+      });
+      return out;
+    })();
 
   // Extra sinuous ribbon swim undulation when archetype is nudibranch_ribbon (1) or segmented (3)
-  const isNudibranchSwim = smoothstep(
-    0.5,
-    1.0,
-    clamp(abs(u.archetypeIndex.sub(1.0)).oneMinus(), 0.0, 1.0),
-  );
-  const isSegmentedSwim = smoothstep(
-    0.5,
-    1.0,
-    clamp(abs(u.archetypeIndex.sub(3.0)).oneMinus(), 0.0, 1.0),
-  );
-
-  // Segmented caterpillar gentle travelling undulation (unchanged)
-  const segWave = sin(worldPos.x.mul(2.8).sub(u.time.mul(1.8)))
-    .mul(0.065)
-    .mul(u.ribbonSwim)
-    .mul(isSegmentedSwim);
-
-  // Nudibranch Rajiform / Spanish-dancer spine glide (head-to-tail travelling wave shared by spine + cilia/beads!)
-  const nudiPhase = budCentreWorld.x.mul(2.45).sub(u.time.mul(2.15));
-  const nudiHeave = sin(nudiPhase).mul(0.088).mul(u.ribbonSwim).mul(isNudibranchSwim);
-  const nudiSway = cos(nudiPhase.mul(0.85)).mul(0.046).mul(u.ribbonSwim).mul(isNudibranchSwim);
-
-  const swimOffset = vec3(
-    float(0.0),
-    segWave.add(nudiHeave),
-    segWave.mul(0.55).add(nudiSway),
-  );
+  const swimOffset = Fn(() => {
+    const off = vec3(0.0, 0.0, 0.0).toVar();
+    If(u.ribbonSwim.greaterThan(0.0001), () => {
+      If(u.archetypeIndex.greaterThan(0.5).and(u.archetypeIndex.lessThan(1.5)), () => {
+        const budCentreX = u.bodyMatrix.mul(vec4(attribute('budCentre', 'vec3'), 1.0)).x;
+        const nudiPhase = budCentreX.mul(2.45).sub(u.time.mul(2.15));
+        const nudiHeave = sin(nudiPhase).mul(0.088).mul(u.ribbonSwim);
+        const nudiSway = cos(nudiPhase.mul(0.85)).mul(0.046).mul(u.ribbonSwim);
+        off.assign(vec3(0.0, nudiHeave, nudiSway));
+      }).ElseIf(u.archetypeIndex.greaterThan(2.5).and(u.archetypeIndex.lessThan(3.5)), () => {
+        const segWave = sin(worldPos.x.mul(2.8).sub(u.time.mul(1.8)))
+          .mul(0.065)
+          .mul(u.ribbonSwim);
+        off.assign(vec3(0.0, segWave, segWave.mul(0.55)));
+      });
+    });
+    return off;
+  })();
 
   return {
+    wf,
+    k0: k,
     point(p: any) {
-      return spinGlobal(budCentreWorld.add(rotateAroundAxis(p.sub(budCentreWorld), budAxisWorld, localSpin)))
-        .add(swimOffset);
+      return applySpin(p, true).add(swimOffset);
     },
     direction(d: any): any {
-      return normalize(spinGlobal(rotateAroundAxis(d, budAxisWorld, localSpin)));
+      return normalize(applySpin(d, false));
     },
   };
 }
@@ -188,15 +209,15 @@ function createBodyMotion(u: HydraUniforms, worldPos: any) {
 function createInstanceFrame(u: HydraUniforms) {
   const rootAttr = attribute('root', 'vec4');
   const reachAttr = attribute('reach', 'vec4');
-  const rootStill = u.bodyMatrix.mul(vec4(rootAttr.xyz, 1.0)).xyz;
+  const rootStill = u.bodyMatrix.mul(vec4(rootAttr.xyz, 1.0)).xyz.toConst();
   const motion = createBodyMotion(u, rootStill);
-  const rootNow = motion.point(rootStill);
+  const rootNow = motion.point(rootStill).toConst();
   const rotDir = (d: any) => motion.direction(u.bodyMatrix.mul(vec4(d, 0.0)).xyz);
-  const outward = rotDir(reachAttr.xyz);
+  const outward = rotDir(reachAttr.xyz).toConst();
   const refAxis = select(abs(reachAttr.y).lessThan(0.9), vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0));
   const rawAcross: any = rotDir(cross(reachAttr.xyz, refAxis));
-  const acrossA: any = normalize(rawAcross.sub(outward.mul(dot(rawAcross, outward))));
-  const acrossB: any = cross(outward, acrossA);
+  const acrossA: any = normalize(rawAcross.sub(outward.mul(dot(rawAcross, outward)))).toConst();
+  const acrossB: any = cross(outward, acrossA).toConst();
 
   return {
     root: rootAttr,
@@ -207,6 +228,8 @@ function createInstanceFrame(u: HydraUniforms) {
     outward,
     acrossA,
     acrossB,
+    wf: motion.wf,
+    k0: motion.k0,
   };
 }
 
@@ -221,7 +244,14 @@ function computePigmentTone(
   rootFade: any = float(0.0),
   personality?: any,
 ) {
-  const patchNoise = mx_noise_vec3(samplePos.mul(u.tonePatchSize)).x.mul(1.6).mul(u.tonePatches);
+  // Scalar mx_noise_float (3x cheaper than mx_noise_vec3().x) gated by uniform u.tonePatches
+  const patchNoise = Fn(() => {
+    const out = float(0.0).toVar();
+    If(u.tonePatches.greaterThan(0.001), () => {
+      out.assign(mx_noise_float(samplePos.mul(u.tonePatchSize)).mul(1.6).mul(u.tonePatches));
+    });
+    return out;
+  })();
   const budRand = fract(sin(dot(budCentre, vec3(12.9898, 78.233, 37.719)).add(1.7)).mul(43758.5453))
     .mul(2.0)
     .sub(1.0);
@@ -248,28 +278,34 @@ function computePigmentTone(
  * Uses immutable `positionGeometry` so cylinder circumference angle is never corrupted by `positionNode`.
  */
 function computeMicroSpeckles(u: HydraUniforms, distAlong: any, radiusRef: any, personality: any) {
-  const angleU = atan(positionGeometry.z, positionGeometry.x).div(Math.PI * 2.0);
-  const layer = (cols: number, seedOffset: number) => {
-    const vCoord = distAlong.div(radiusRef.mul((Math.PI * 2.0) / cols));
-    const cell = vec2(angleU.mul(cols), vCoord);
-    const id = floor(cell);
-    const f = fract(cell);
-    const h = fract(
-      sin(dot(id, vec2(127.1, 311.7)).add(personality.mul(91.3)).add(seedOffset)).mul(43758.5453),
-    );
-    const present = select(h.lessThan(u.dirt.mul(0.3)), float(1.0), float(0.0));
-    const center = vec2(fract(h.mul(1731.7)), fract(h.mul(4173.3))).mul(0.6).add(0.2);
-    const stretch = vec2(
-      mix(float(1.0), float(3.0), pow(fract(h.mul(733.1)), 3.0)),
-      mix(float(1.0), float(3.0), pow(fract(h.mul(919.7)), 3.0)),
-    );
-    const rad = u.dirtSize.mul(mix(float(0.4), float(1.0), fract(h.mul(271.9))));
-    const d = length(f.sub(center).mul(stretch));
-    const aaFade = smoothstep(rad, rad.mul(3.0), fwidth(vCoord));
-    return smoothstep(rad.mul(0.5), rad, d).oneMinus().mul(present).mul(aaFade.oneMinus());
-  };
-  const mask = max(layer(6, 0.0), layer(15, 57.3));
-  return mix(vec3(1.0), u.dirtTone, mask);
+  return Fn(() => {
+    const outCol = vec3(1.0).toVar();
+    If(u.dirt.greaterThan(0.001), () => {
+      const angleU = atan(positionGeometry.z, positionGeometry.x).div(Math.PI * 2.0);
+      const layer = (cols: number, seedOffset: number) => {
+        const vCoord = distAlong.div(radiusRef.mul((Math.PI * 2.0) / cols));
+        const cell = vec2(angleU.mul(cols), vCoord);
+        const id = floor(cell);
+        const f = fract(cell);
+        const h = fract(
+          sin(dot(id, vec2(127.1, 311.7)).add(personality.mul(91.3)).add(seedOffset)).mul(43758.5453),
+        );
+        const present = select(h.lessThan(u.dirt.mul(0.3)), float(1.0), float(0.0));
+        const center = vec2(fract(h.mul(1731.7)), fract(h.mul(4173.3))).mul(0.6).add(0.2);
+        const stretch = vec2(
+          mix(float(1.0), float(3.0), pow(fract(h.mul(733.1)), 3.0)),
+          mix(float(1.0), float(3.0), pow(fract(h.mul(919.7)), 3.0)),
+        );
+        const rad = u.dirtSize.mul(mix(float(0.4), float(1.0), fract(h.mul(271.9))));
+        const d = length(f.sub(center).mul(stretch));
+        const aaFade = smoothstep(rad, rad.mul(3.0), fwidth(vCoord));
+        return smoothstep(rad.mul(0.5), rad, d).oneMinus().mul(present).mul(aaFade.oneMinus());
+      };
+      const mask = max(layer(6, 0.0), layer(15, 57.3));
+      outCol.assign(mix(vec3(1.0), u.dirtTone, mask));
+    });
+    return outCol;
+  })();
 }
 
 function baseAlbedoFromTint(u: HydraUniforms, tintXY: any): any {
@@ -331,16 +367,19 @@ function buildBioOpticalMaterial(
   mat.sheenNode = mix(vec3(1.0), albedo, 0.45).mul(sheenVal.mul(0.48));
   mat.sheenRoughnessNode = float(0.5);
 
-  // Physical thin-film interference iridescence (strictly 0 on matte velvet shells unless overridden)
-  const iridAmount =
-    overrides?.iridescence !== undefined
-      ? clamp(overrides.iridescence, 0.0, 1.0)
-      : overrides?.matteShell
-        ? float(0.0)
+  // Physical thin-film interference iridescence.
+  // Leave iridescenceNode unset on matte shells so Three.js strips the Airy thin-film BRDF completely!
+  if (!overrides?.matteShell || overrides?.iridescence !== undefined) {
+    const iridAmount =
+      overrides?.iridescence !== undefined
+        ? clamp(overrides.iridescence, 0.0, 1.0)
         : clamp(u.iridescence.mul(mix(float(0.55), float(1.45), u.macroIridescence)), 0.0, 1.0);
-  mat.iridescenceNode = iridAmount;
-  mat.iridescenceIORNode = u.iridescenceIOR;
-  mat.iridescenceThicknessNode = u.iridescenceThickness;
+    mat.iridescenceNode = iridAmount;
+    mat.iridescenceIORNode = u.iridescenceIOR;
+    mat.iridescenceThicknessNode = u.iridescenceThickness;
+  } else {
+    mat.iridescence = 0;
+  }
 
   // Beer-Lambert volumetric absorption deepens saturated colors gracefully in Light Studio
   const beerFactor = exp(
@@ -403,21 +442,41 @@ export function createBodyMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
   const skirtColor = mix(u.accentColor, hemTint, hemBand.mul(0.55));
 
   // Biological swimming-wing macro surface detail on nudibranch (Spanish-dancer translucent vein network + lace margin speckles!)
-  const wingDetailMask = isNudibranch.mul(smoothstep(0.42, 0.62, tEdge));
-  const veinNoiseA = mx_noise_vec3(positionGeometry.mul(vec3(16.0, 7.0, 16.0))).x;
-  const veinNoiseB = mx_noise_vec3(positionGeometry.mul(vec3(34.0, 14.0, 34.0))).y;
-  // Branching vascular translucent ribs running across the swimming skirt
-  const veinRidges = smoothstep(0.16, 0.0, abs(veinNoiseA.add(veinNoiseB.mul(0.42)))).mul(wingDetailMask);
-  // Fine organic cellular skin grain + bioluminescent rose-gold/violet lace margin spots near hem (tEdge > 0.78)
-  const cellGrain = mx_noise_vec3(positionGeometry.mul(48.0)).x.mul(0.5).add(0.5);
-  const marginSpots = smoothstep(0.62, 0.82, mx_noise_vec3(positionGeometry.mul(24.0)).z.mul(0.5).add(0.5))
-    .mul(smoothstep(0.76, 0.96, tEdge))
-    .mul(wingDetailMask);
-  const detailedSkirt = mix(
-    skirtColor.mul(mix(float(1.0), mix(float(0.86), float(1.14), cellGrain), wingDetailMask.mul(0.75))),
-    u.bodyColor.mul(1.12),
-    veinRidges.mul(0.38),
-  ).add(vec3(1.0, 0.84, 0.92).mul(marginSpots.mul(0.28)));
+  // Gated so non-nudibranch species & inner body pixels execute zero 3D noise evaluations; uses scalar mx_noise_float (3x cheaper)!
+  const detailedSkirt = Fn(() => {
+    const outCol = skirtColor.toVar();
+    If(
+      u.archetypeIndex.greaterThan(0.5).and(u.archetypeIndex.lessThan(1.5)).and(tEdge.greaterThan(0.42)),
+      () => {
+        const wingDetailMask = smoothstep(0.42, 0.62, tEdge);
+        const veinNoiseA = mx_noise_float(positionGeometry.mul(vec3(16.0, 7.0, 16.0)));
+        const veinNoiseB = mx_noise_float(
+          positionGeometry.mul(vec3(34.0, 14.0, 34.0)).add(vec3(17.3, 31.7, 11.1)),
+        );
+        const veinRidges = smoothstep(0.16, 0.0, abs(veinNoiseA.add(veinNoiseB.mul(0.42)))).mul(
+          wingDetailMask,
+        );
+        const cellGrain = mx_noise_float(positionGeometry.mul(48.0)).mul(0.5).add(0.5);
+        const marginSpots = smoothstep(
+          0.62,
+          0.82,
+          mx_noise_float(positionGeometry.mul(24.0).add(vec3(9.4, 21.8, 43.2))).mul(0.5).add(0.5),
+        )
+          .mul(smoothstep(0.76, 0.96, tEdge))
+          .mul(wingDetailMask);
+        outCol.assign(
+          mix(
+            skirtColor.mul(
+              mix(float(1.0), mix(float(0.86), float(1.14), cellGrain), wingDetailMask.mul(0.75)),
+            ),
+            u.bodyColor.mul(1.12),
+            veinRidges.mul(0.38),
+          ).add(vec3(1.0, 0.84, 0.92).mul(marginSpots.mul(0.28))),
+        );
+      },
+    );
+    return outCol;
+  })();
 
   const nudiBase = mix(
     mix(u.bodyColor, u.secondaryAccentColor, crestBand),
@@ -491,55 +550,69 @@ export function createBodyMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
   // Subtle liquid metallic luster on the iridescent violet-emerald inner ruffle crest
   mat.metalnessNode = isNudibranch.mul(crestBand).mul(0.42);
 
-  const worldPos = u.bodyMatrix.mul(vec4(positionGeometry, 1.0)).xyz;
-  const budCentreWorld = u.bodyMatrix.mul(vec4(attribute('budCentre', 'vec3'), 1.0)).xyz;
+  const worldPos = u.bodyMatrix.mul(vec4(positionGeometry, 1.0)).xyz.toConst();
+  const baseWorldNorm = u.bodyMatrix.mul(vec4(normalGeometry, 0.0)).xyz.toConst();
+
+  // Branch wing/skirt flap deformation on archetype & ribbonSwim (zero Rodrigues math on static/colony bodies!)
+  const flapData = Fn(() => {
+    const outAngle = float(0.0).toVar();
+    const outFlutter = float(0.0).toVar();
+    If(u.ribbonSwim.greaterThan(0.0001), () => {
+      If(u.archetypeIndex.greaterThan(0.5).and(u.archetypeIndex.lessThan(1.5)), () => {
+        const budCentreX = u.bodyMatrix.mul(vec4(attribute('budCentre', 'vec3'), 1.0)).x;
+        const wingFlex = smoothstep(0.18, 0.96, tEdge);
+        const wingPhase = budCentreX.mul(3.15).sub(u.time.mul(2.35)).sub(wingFlex.mul(1.15));
+        const rajiformWave = sin(wingPhase)
+          .mul(0.42)
+          .add(sin(wingPhase.mul(2.0).add(0.45)).mul(0.065).mul(wingFlex));
+        outAngle.assign(rajiformWave.mul(pow(wingFlex, 1.15)).mul(u.ribbonSwim));
+      }).ElseIf(u.archetypeIndex.greaterThan(2.5).and(u.archetypeIndex.lessThan(3.5)), () => {
+        const budCentreX = u.bodyMatrix.mul(vec4(attribute('budCentre', 'vec3'), 1.0)).x;
+        const ribSeed = tintAttr.z.mul(26.18);
+        const strokePhase = u.time.mul(2.15).sub(segRibT.mul(2.8)).sub(budCentreX.mul(1.45));
+        const octopusSweep = sin(strokePhase)
+          .mul(0.44)
+          .add(sin(strokePhase.mul(1.6).add(ribSeed)).mul(0.18).mul(segRibT));
+        outAngle.assign(octopusSweep.mul(pow(segRibT, 1.15)).mul(u.ribbonSwim));
+        outFlutter.assign(
+          cos(strokePhase.add(ribSeed.mul(0.5)))
+            .mul(0.085)
+            .mul(segRibT.mul(segRibT))
+            .mul(u.ribbonSwim),
+        );
+      });
+    });
+    return vec2(outAngle, outFlutter);
+  })().toConst();
+
+  const totalFlapAngle = flapData.x;
+  const tipFlutter = flapData.y;
+  const budCentreWorld = u.bodyMatrix.mul(vec4(attribute('budCentre', 'vec3'), 1.0)).xyz.toConst();
   const budAxisWorld = normalize(
     u.bodyMatrix.mul(vec4(attribute('budAxis', 'vec3'), 0.0)).xyz.add(vec3(1e-5, 0.0, 0.0)),
-  );
+  ).toConst();
+  const flapC = cos(totalFlapAngle).toConst();
+  const flapS = sin(totalFlapAngle).toConst();
 
-  // 1) True Rajiform / Stingray-to-Spanish-Dancer bilateral travelling wave undulation on nudibranch wings:
-  const wingFlex = smoothstep(0.18, 0.96, tEdge);
-  const wingPhase = budCentreWorld.x
-    .mul(3.15)
-    .sub(u.time.mul(2.35))
-    .sub(wingFlex.mul(1.15));
-  const rajiformWave = sin(wingPhase)
-    .mul(0.42)
-    .add(sin(wingPhase.mul(2.0).add(0.45)).mul(0.065).mul(wingFlex));
-  const nudiFlapAngle = rajiformWave
-    .mul(pow(wingFlex, 1.15))
-    .mul(u.ribbonSwim)
-    .mul(isNudibranch);
+  const undulatedPos = Fn(() => {
+    const out = worldPos.toVar();
+    If(abs(totalFlapAngle).greaterThan(0.0001).or(abs(tipFlutter).greaterThan(0.0001)), () => {
+      out.assign(
+        budCentreWorld
+          .add(rotateAroundAxisCS(worldPos.sub(budCentreWorld), budAxisWorld, flapC, flapS))
+          .add(budAxisWorld.mul(tipFlutter)),
+      );
+    });
+    return out;
+  })().toConst();
 
-  // 2) Octopus / Jellyfish gliding propulsion wave on metameric terracotta pleated collar curtains:
-  // Rhythmic blooming flare & sweep travelling along the body + undulating down every pleated terracotta curtain!
-  const ribSeed = tintAttr.z.mul(26.18); // [0..2*PI] azimuthal phase around each collar
-  const strokePhase = u.time.mul(2.15).sub(segRibT.mul(2.8)).sub(budCentreWorld.x.mul(1.45));
-  const octopusSweep = sin(strokePhase)
-    .mul(0.44)
-    .add(sin(strokePhase.mul(1.6).add(ribSeed)).mul(0.18).mul(segRibT));
-  const segFlapAngle = octopusSweep
-    .mul(pow(segRibT, 1.15))
-    .mul(u.ribbonSwim)
-    .mul(isSegmented);
-
-  const totalFlapAngle = nudiFlapAngle.add(segFlapAngle);
-
-  // Flowing underwater wake sweep carrying the terracotta skirt tips backward/forward with each pulse
-  const tipFlutter = cos(strokePhase.add(ribSeed.mul(0.5)))
-    .mul(0.085)
-    .mul(segRibT.mul(segRibT))
-    .mul(u.ribbonSwim)
-    .mul(isSegmented);
-
-  const undulatedPos = budCentreWorld
-    .add(rotateAroundAxis(worldPos.sub(budCentreWorld), budAxisWorld, totalFlapAngle))
-    .add(budAxisWorld.mul(tipFlutter));
-  const undulatedNorm = rotateAroundAxis(
-    u.bodyMatrix.mul(vec4(normalGeometry, 0.0)).xyz,
-    budAxisWorld,
-    totalFlapAngle,
-  );
+  const undulatedNorm = Fn(() => {
+    const out = baseWorldNorm.toVar();
+    If(abs(totalFlapAngle).greaterThan(0.0001), () => {
+      out.assign(rotateAroundAxisCS(baseWorldNorm, budAxisWorld, flapC, flapS));
+    });
+    return out;
+  })();
 
   const motion = createBodyMotion(u, undulatedPos);
   mat.positionNode = motion.point(undulatedPos);
@@ -562,7 +635,7 @@ function unfurlFactor(u: HydraUniforms, personality: any): any {
   return float(1.0).sub(inv.mul(inv).mul(inv));
 }
 
-function createBeadFrame(u: HydraUniforms) {
+function createBeadFrame(u: HydraUniforms, needRingBasis = false) {
   const frame = createInstanceFrame(u);
   const tintAttr = attribute('tint', 'vec3');
   const tone = computePigmentTone(
@@ -571,17 +644,20 @@ function createBeadFrame(u: HydraUniforms) {
     attribute('budCentre', 'vec3'),
     float(0.0),
     frame.personality,
-  );
-  const paint = baseAlbedoFromTint(u, tintAttr.xy).mul(tone);
+  ).toVarying();
+  const shut = tuftAO(u, tintAttr.z).toVarying();
+  const paint = baseAlbedoFromTint(u, tintAttr.xy).mul(tone).toVarying();
   const unfurl = unfurlFactor(u, frame.personality);
   const radius = frame.length.mul(0.5).mul(u.beadSize).mul(unfurl);
-  const wf = createWaveField(u, frame.rootStill);
-  const k = wf.knock(float(0.0));
-  const lean = wf.heading.mul(k.along).add(wf.rise.mul(k.up)).mul(u.beadWave);
+  // Reuse wave field already evaluated by createInstanceFrame
+  const lean = frame.wf.heading
+    .mul(frame.k0.along)
+    .add(frame.wf.rise.mul(frame.k0.up))
+    .mul(u.beadWave);
   const standing: any = normalize(frame.outward.add(lean));
-  const ringA: any = normalize(frame.acrossA.sub(standing.mul(dot(frame.acrossA, standing))));
-  const ring = ringA.mul(positionGeometry.x).add(cross(ringA, standing).mul(positionGeometry.z));
-  const shut = tuftAO(u, tintAttr.z).toVarying();
+  const ringA: any = needRingBasis
+    ? normalize(frame.acrossA.sub(standing.mul(dot(frame.acrossA, standing))))
+    : frame.acrossA;
 
   return {
     own: frame.personality,
@@ -593,21 +669,56 @@ function createBeadFrame(u: HydraUniforms) {
     lean,
     standing,
     ringA,
-    ring,
     shut,
   };
 }
 
+/**
+ * Exact Camera-Facing Analytical Ray-Sphere Impostor for Micro-Beads.
+ * Uses a 2-triangle (4-vertex) front-tangent billboard per bead instead of a 48-triangle (35-vertex)
+ * polygon sphere: 24x fewer triangles, 8.75x fewer vertex invocations, mathematically smooth spheres
+ * at any macro zoom, and exact frag depth!
+ */
 export function createBeadMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
-  const b = createBeadFrame(u);
-  const theta = positionGeometry.y.mul(Math.PI);
-  const c = cos(theta).negate();
-  const s = sin(theta);
-  const sphereCenter = b.foot.add(b.standing.mul(b.radius));
-  const surfNorm = b.ring.mul(s).add(b.standing.mul(c));
-  // depthFromCrown: 0 at top of bead (y=1, c=+1), 2*radius at foot (y=0, c=-1)
-  // Spec-compliant WebGL2 + WebGPU smoothstep (edge0 < edge1)!
-  const depthFromCrown = c.oneMinus().mul(b.radius);
+  const b = createBeadFrame(u, false);
+  const sphereCenter = b.foot.add(b.standing.mul(b.radius)).toConst();
+  const toCam = normalize(cameraPosition.sub(sphereCenter)).toConst();
+  const camUpWorld = cameraWorldMatrix.mul(vec4(0.0, 1.0, 0.0, 0.0)).xyz;
+  const right = normalize(cross(camUpWorld, toCam)).toConst();
+  const up = cross(toCam, right).toConst();
+
+  const worldQuadPos = sphereCenter
+    .add(toCam.mul(b.radius))
+    .add(right.mul(positionGeometry.x.mul(b.radius).mul(1.02)))
+    .add(up.mul(positionGeometry.y.mul(b.radius).mul(1.02)));
+
+  const vCenter: any = sphereCenter.toVarying();
+  const vRadius: any = b.radius.toVarying();
+  const vStanding: any = b.standing.toVarying();
+  const vWorldPos: any = worldQuadPos.toVarying();
+
+  // Exact world-space ray-sphere intersection in fragment shader
+  const rayDir = normalize(vWorldPos.sub(cameraPosition));
+  const oc = cameraPosition.sub(vCenter);
+  const bDot = dot(oc, rayDir);
+  const cDot = dot(oc, oc).sub(vRadius.mul(vRadius));
+  const disc = bDot.mul(bDot).sub(cDot);
+
+  const hitData = Fn(() => {
+    If(vRadius.lessThan(0.00001).or(disc.lessThan(0.0)), () => {
+      Discard();
+    });
+    const tHit = bDot.negate().sub(sqrt(max(disc, 0.0)));
+    const hitWorld = cameraPosition.add(rayDir.mul(tHit));
+    const surfNorm = hitWorld.sub(vCenter).div(max(vRadius, 0.00001));
+    const hitViewZ = cameraViewMatrix.mul(vec4(hitWorld, 1.0)).z;
+    return vec4(surfNorm, hitViewZ);
+  })();
+
+  const surfNorm = hitData.xyz;
+  const hitViewZ = hitData.w;
+  const cosCrown = dot(surfNorm, vStanding);
+  const depthFromCrown = cosCrown.oneMinus().mul(vRadius);
   const bedAO = mix(
     u.shadeFloor,
     float(1.0),
@@ -630,15 +741,20 @@ export function createBeadMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
     },
   );
 
-  mat.positionNode = sphereCenter.add(surfNorm.mul(b.radius));
-  const vNorm = surfNorm.toVarying();
-  mat.normalNode = transformNormalToView(vNorm);
-  mat.clearcoatNormalNode = transformNormalToView(vNorm);
+  mat.positionNode = worldQuadPos;
+  mat.depthNode = viewZToPerspectiveDepth(hitViewZ, cameraNear, cameraFar);
+  mat.normalNode = transformNormalToView(surfNorm);
+  mat.clearcoatNormalNode = transformNormalToView(surfNorm);
   return mat;
 }
 
+/**
+ * Camera-Facing Curved Cylindrical Ribbon for Micro-Hairs / Cilia.
+ * 4 triangles (6 vertices) per hair instead of 24 triangles (20 vertices): 6x fewer triangles,
+ * zero sub-pixel dropout, identical cylindrical shading.
+ */
 export function createHairMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
-  const b = createBeadFrame(u);
+  const b = createBeadFrame(u, true);
   const t = positionGeometry.y;
   const hLen = b.radius.mul(u.hairLength);
   const hGirth = b.radius.mul(u.hairGirth).mul(t.oneMinus());
@@ -652,6 +768,16 @@ export function createHairMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
   const spinePos = b.foot
     .add(b.standing.mul(b.radius.mul(1.9)))
     .add(b.standing.mul(t).add(bendDir.mul(t).mul(t)).mul(hLen));
+
+  const hairTan: any = normalize(b.standing.add(bendDir.mul(t.mul(2.0))));
+  const toCam: any = normalize(cameraPosition.sub(spinePos));
+  const rawSide: any = cross(hairTan, toCam);
+  const sideLenSq = dot(rawSide, rawSide);
+  const side: any = select(
+    sideLenSq.greaterThan(0.0001),
+    rawSide.div(sqrt(max(sideLenSq, 0.0001))),
+    b.ringA,
+  );
 
   const mat = buildBioOpticalMaterial(
     u,
@@ -668,11 +794,12 @@ export function createHairMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
       matteShell: true,
     },
   );
+  mat.side = THREE.DoubleSide;
 
-  mat.positionNode = spinePos.add(b.ring.mul(hGirth));
-  const vNorm = b.ring.toVarying();
-  mat.normalNode = transformNormalToView(vNorm);
-  mat.clearcoatNormalNode = transformNormalToView(vNorm);
+  mat.positionNode = spinePos.add(side.mul(positionGeometry.x.mul(hGirth)));
+  const cylNorm = normalize(side.mul(positionGeometry.x).add(toCam.mul(0.85))).toVarying();
+  mat.normalNode = transformNormalToView(cylNorm);
+  mat.clearcoatNormalNode = transformNormalToView(cylNorm);
   return mat;
 }
 
@@ -701,21 +828,32 @@ export function createTentacleMaterial(
   const distFromRoot = effLength.sub(distFromTip);
   const tAlong = distFromRoot.div(max(effLength, 0.001));
 
-  // Fluid wake + organic turbulence sway (zero hover-morphing!)
+  // Fluid wake + organic turbulence sway (pin instance-constants so evalSpine(t) & evalSpine(t+0.05) never recompute)
   const wakeVel = u.wakeMatrix.mul(vec4(f.root.xyz, 1.0)).xyz.sub(f.rootStill).mul(2.0);
   const inwardDot = min(dot(wakeVel, f.outward), 0.0);
-  const swirl = mx_noise_vec3(
-    f.rootNow.mul(0.3).add(vec3(0.0, u.time.mul(0.22), u.time.mul(0.1))),
-  );
+  const swirl = Fn(() => {
+    const out = vec3(0.0, 0.0, 0.0).toVar();
+    If(u.sway.greaterThan(0.001), () => {
+      out.assign(
+        mx_noise_vec3(
+          f.rootNow.mul(0.3).add(vec3(0.0, u.time.mul(0.22), u.time.mul(0.1))),
+        ).mul(u.sway),
+      );
+    });
+    return out;
+  })();
   const swayVec = wakeVel
     .sub(f.outward.mul(inwardDot).mul(0.85))
-    .add(swirl.mul(u.sway));
+    .add(swirl)
+    .toConst();
 
   const forkDir = (ang: any) => f.acrossA.mul(cos(ang)).add(f.acrossB.mul(sin(ang)));
-  const dir1 = forkDir(forkAttr.y);
-  const dir2 = forkDir(forkAttr.w);
+  const dir1 = forkDir(forkAttr.y).toConst();
+  const dir2 = forkDir(forkAttr.w).toConst();
+  const wSpeed = u.time.mul(f.personality.mul(0.5).add(0.9)).toConst();
+  const wSeed = f.personality.mul(40.0).toConst();
 
-  const wf = createWaveField(u, f.rootStill);
+  const wf = f.wf;
   const phaseSpan = mix(float(0.32), float(0.12), u.wavePunch);
   const waveAt = (s: any) => {
     const k = wf.knock(s.mul(phaseSpan));
@@ -729,8 +867,6 @@ export function createTentacleMaterial(
       .mul(branchBias(forkAttr.x))
       .add(dir2.mul(branchBias(forkAttr.z)).mul(0.8));
 
-    const wSpeed = u.time.mul(f.personality.mul(0.5).add(0.9));
-    const wSeed = f.personality.mul(40.0);
     const wriggleVec = f.acrossA
       .mul(sin(s.mul(3.2).sub(wSpeed).add(wSeed)))
       .add(f.acrossB.mul(sin(s.mul(2.6).sub(wSpeed.mul(0.8)).add(wSeed.mul(1.7)))));
@@ -772,20 +908,29 @@ export function createTentacleMaterial(
     .mul(u.radiusCompensation)
     .mul(float(0.18).add(unfurl.mul(0.82)));
 
-  // Smooth organic webbed fork crotches
+  // Smooth organic webbed fork crotches (skip pow() completely on unforked segments!)
   const forkWebbing = (splitT: any, fDir: any, scale: number) => {
     const back = fDir.negate();
-    const sep = max(tAlong.sub(splitT), 0.0).mul(f.length).mul(u.forkSpread).mul(scale);
-    const facing = max(dot(radialDir, back), 0.0);
-    const webRange = radius.mul(4.0).mul(u.forkWeb).add(1e-5);
-    const webFade = smoothstep(webRange.mul(0.25), webRange, sep).oneMinus();
-    const stretchAmt = max(
-      sep.mul(1.15).mul(pow(facing, 0.4)).sub(radius.mul(facing)),
-      0.0,
-    ).mul(webFade);
+    const res = Fn(() => {
+      const out = vec2(0.0, 0.0).toVar();
+      const sep: any = tAlong.sub(splitT);
+      If(u.forkWeb.greaterThan(0.001).and(sep.greaterThan(0.0001)), () => {
+        const sepDist = sep.mul(f.length).mul(u.forkSpread).mul(scale);
+        const facing = max(dot(radialDir, back), 0.0);
+        const webRange = radius.mul(4.0).mul(u.forkWeb).add(1e-5);
+        const webFade = smoothstep(webRange.mul(0.25), webRange, sepDist).oneMinus();
+        const stretchAmt = max(
+          sepDist.mul(1.15).mul(pow(facing, 0.4)).sub(radius.mul(facing)),
+          0.0,
+        ).mul(webFade);
+        out.x.assign(stretchAmt);
+        out.y.assign(facing.mul(clamp(stretchAmt.div(radius.add(1e-5)), 0.0, 1.0)).mul(0.85));
+      });
+      return out;
+    })();
     return {
-      stretch: back.mul(stretchAmt),
-      flatten: back.mul(facing).mul(clamp(stretchAmt.div(radius.add(1e-5)), 0.0, 1.0)).mul(0.85),
+      stretch: back.mul(res.x),
+      flatten: back.mul(res.y),
     };
   };
 
@@ -824,26 +969,30 @@ export function createTentacleMaterial(
 
   const finalAlbedo = baseAlbedoFromTint(u, tintAttr.xy).mul(tone).mul(opalShift);
 
-  // Transverse organic ring cuts along shaft
-  const evalCut = (seedK: number, chanceScale: number) => {
-    const r0 = fract(f.personality.mul(seedK));
-    const r1 = fract(f.personality.mul(seedK * 3.7 + 1.3));
-    const across = vDist
-      .sub(f.length.mul(mix(float(0.18), float(0.72), r1)))
-      .div(u.thickness.mul(0.1));
-    const inCut = exp(across.mul(across).negate())
-      .mul(u.cutDepth)
-      .mul(select(r0.lessThan(u.cuts.mul(chanceScale)), float(1.0), float(0.0)));
-    return { across, inCut };
-  };
-
-  const cutA = evalCut(13.7, 1.0);
-  const cutB = evalCut(29.3, 0.5);
-  const cutSlope = cutA.across
-    .mul(cutA.inCut)
-    .add(cutB.across.mul(cutB.inCut))
-    .mul(-1.6);
-  const cutShadow = clamp(cutA.inCut.add(cutB.inCut), 0.0, 1.0);
+  // Transverse organic ring cuts along shaft (skipped in fragment shader when cuts/cutDepth === 0)
+  const cutResult = Fn(() => {
+    const out = vec2(0.0, 0.0).toVar();
+    If(u.cuts.greaterThan(0.001).and(u.cutDepth.greaterThan(0.001)), () => {
+      const evalCut = (seedK: number, chanceScale: number) => {
+        const r0 = fract(f.personality.mul(seedK));
+        const r1 = fract(f.personality.mul(seedK * 3.7 + 1.3));
+        const across = vDist
+          .sub(f.length.mul(mix(float(0.18), float(0.72), r1)))
+          .div(u.thickness.mul(0.1));
+        const inCut = exp(across.mul(across).negate())
+          .mul(u.cutDepth)
+          .mul(select(r0.lessThan(u.cuts.mul(chanceScale)), float(1.0), float(0.0)));
+        return { across, inCut };
+      };
+      const cutA = evalCut(13.7, 1.0);
+      const cutB = evalCut(29.3, 0.5);
+      out.x.assign(cutA.across.mul(cutA.inCut).add(cutB.across.mul(cutB.inCut)).mul(-1.6));
+      out.y.assign(clamp(cutA.inCut.add(cutB.inCut), 0.0, 1.0));
+    });
+    return out;
+  })();
+  const cutSlope = cutResult.x;
+  const cutShadow = cutResult.y;
   const bedAO = mix(u.shadeFloor, float(1.0), smoothstep(0.0, u.bedShade, vDist));
 
   const mat = buildBioOpticalMaterial(

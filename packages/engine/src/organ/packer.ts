@@ -53,44 +53,83 @@ interface PlacedUnit {
 }
 
 class VariableRadiusGrid {
-  private readonly cellSize: number;
-  private readonly cells = new Map<number, number[]>();
+  private readonly invCellSize: number;
+  private readonly tableMask = 16383;
+  private readonly head = new Int32Array(16384);
+  private next: Int32Array;
+  private keys: Int32Array;
+  private vals: Int32Array;
+  private count = 0;
 
-  constructor(cellSize: number) {
-    this.cellSize = Math.max(cellSize, 1e-3);
-  }
-
-  private c(v: number): number {
-    return Math.floor(v / this.cellSize) + 512;
-  }
-
-  private key(x: number, y: number, z: number): number {
-    return x + 1024 * (y + 1024 * z);
+  constructor(cellSize: number, initialCap = 4096) {
+    this.invCellSize = 1 / Math.max(cellSize, 1e-3);
+    this.head.fill(-1);
+    this.next = new Int32Array(initialCap);
+    this.keys = new Int32Array(initialCap);
+    this.vals = new Int32Array(initialCap);
   }
 
   clear(): void {
-    this.cells.clear();
+    this.head.fill(-1);
+    this.count = 0;
   }
 
-  insert(idx: number, p: THREE.Vector3): void {
-    const k = this.key(this.c(p.x), this.c(p.y), this.c(p.z));
-    const arr = this.cells.get(k);
-    if (arr) arr.push(idx);
-    else this.cells.set(k, [idx]);
+  insert(val: number, p: THREE.Vector3): void {
+    const idx = this.count++;
+    if (idx >= this.next.length) {
+      const cap = this.next.length * 2;
+      const nNext = new Int32Array(cap);
+      nNext.set(this.next);
+      this.next = nNext;
+      const nKeys = new Int32Array(cap);
+      nKeys.set(this.keys);
+      this.keys = nKeys;
+      const nVals = new Int32Array(cap);
+      nVals.set(this.vals);
+      this.vals = nVals;
+    }
+    const cx = Math.floor(p.x * this.invCellSize) + 512;
+    const cy = Math.floor(p.y * this.invCellSize) + 512;
+    const cz = Math.floor(p.z * this.invCellSize) + 512;
+    const bucket =
+      (Math.imul(cx, 73856093) ^ Math.imul(cy, 19349663) ^ Math.imul(cz, 83492791)) &
+      this.tableMask;
+    this.keys[idx] = ((cx & 0x3ff) << 20) | ((cy & 0x3ff) << 10) | (cz & 0x3ff);
+    this.vals[idx] = val;
+    this.next[idx] = this.head[bucket]!;
+    this.head[bucket] = idx;
   }
 
   queryIndices(p: THREE.Vector3, searchRad: number, out: number[]): void {
     out.length = 0;
-    const span = Math.max(1, Math.ceil(searchRad / this.cellSize));
-    const cx = this.c(p.x);
-    const cy = this.c(p.y);
-    const cz = this.c(p.z);
+    const inv = this.invCellSize;
+    const span = Math.max(1, Math.ceil(searchRad * inv));
+    const cx = Math.floor(p.x * inv) + 512;
+    const cy = Math.floor(p.y * inv) + 512;
+    const cz = Math.floor(p.z * inv) + 512;
+    const head = this.head;
+    const next = this.next;
+    const keys = this.keys;
+    const vals = this.vals;
+    const mask = this.tableMask;
     for (let dx = -span; dx <= span; dx++) {
+      const gx = cx + dx;
+      const hx = Math.imul(gx, 73856093);
+      const kx = (gx & 0x3ff) << 20;
       for (let dy = -span; dy <= span; dy++) {
+        const gy = cy + dy;
+        const hxy = hx ^ Math.imul(gy, 19349663);
+        const kxy = kx | ((gy & 0x3ff) << 10);
         for (let dz = -span; dz <= span; dz++) {
-          const arr = this.cells.get(this.key(cx + dx, cy + dy, cz + dz));
-          if (!arr) continue;
-          for (let i = 0; i < arr.length; i++) out.push(arr[i]!);
+          const gz = cz + dz;
+          const bucket = (hxy ^ Math.imul(gz, 83492791)) & mask;
+          let idx = head[bucket]!;
+          if (idx === -1) continue;
+          const k = kxy | (gz & 0x3ff);
+          while (idx !== -1) {
+            if (keys[idx] === k) out.push(vals[idx]!);
+            idx = next[idx]!;
+          }
         }
       }
     }
@@ -136,7 +175,7 @@ export function packUnitsOnSurface(
     const cx = ay * bz - az * by;
     const cy = az * bx - ax * bz;
     const cz = ax * by - ay * bx;
-    totalArea += 0.5 * Math.hypot(cx, cy, cz);
+    totalArea += 0.5 * Math.sqrt(cx * cx + cy * cy + cz * cz);
     cdf[t] = totalArea;
   }
 

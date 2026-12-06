@@ -7,8 +7,12 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { WebGPURenderer } from 'three/webgpu';
 import {
   detectWebGpuSupport,
+  getLodProfile,
+  predictInitialLod,
   probeCapabilities,
   resolveRequestedBackend,
+  type GpuTier,
+  type LodProfile,
   type RendererBackendKind,
   type RendererCapabilities,
 } from './capabilities.js';
@@ -67,6 +71,47 @@ export interface HydraEngineStats {
   frillCount: number;
   buildMs: number;
   rebuilding: boolean;
+}
+
+const DEG2RAD = Math.PI / 180;
+
+/**
+ * Keeps landscape/desktop framing 100% identical while smoothly adapting vertical FOV on
+ * narrow portrait screens (phones) without wide-angle fish-eye distortion.
+ */
+function computeEffectiveFov(baseFov: number, aspect: number): number {
+  if (aspect >= 1.0) return baseFov;
+  const clampedAspect = Math.max(aspect, 0.35);
+  const halfRad = baseFov * 0.5 * DEG2RAD;
+  const adapted = (2 * Math.atan(Math.tan(halfRad) / Math.pow(clampedAspect, 0.38))) / DEG2RAD;
+  return Math.min(48, Math.max(baseFov, adapted));
+}
+
+/**
+ * Computes a gentle distance multiplier for portrait viewports (1.0 on landscape/desktop)
+ * so wide horizontal specimens sit centered with generous breathing room on tall phone screens.
+ */
+function computePortraitDistanceScale(aspect: number): number {
+  if (aspect >= 1.0) return 1.0;
+  const clampedAspect = Math.max(aspect, 0.35);
+  return Math.min(1.9, Math.pow(1.0 / clampedAspect, 0.66));
+}
+
+function adaptCameraPosition(
+  basePos: readonly [number, number, number],
+  baseTarget: readonly [number, number, number],
+  aspect: number,
+  out = new THREE.Vector3(),
+): THREE.Vector3 {
+  const scale = computePortraitDistanceScale(aspect);
+  const dx = basePos[0] - baseTarget[0];
+  const dy = basePos[1] - baseTarget[1];
+  const dz = basePos[2] - baseTarget[2];
+  return out.set(
+    baseTarget[0] + dx * scale,
+    baseTarget[1] + dy * scale,
+    baseTarget[2] + dz * scale,
+  );
 }
 
 function handheldNoise(t: number, salt: number): number {
@@ -157,6 +202,38 @@ function createSheetTemplate(wSegs: number, hSegs: number): THREE.BufferGeometry
   return geo;
 }
 
+/** 2-triangle (4-vertex) unit quad [-1, 1] for analytical ray-sphere micro-bead impostors. */
+function createBillboardQuadTemplate(): THREE.BufferGeometry {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute(
+    'position',
+    new THREE.Float32BufferAttribute([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0], 3),
+  );
+  geo.setIndex([0, 1, 2, 0, 2, 3]);
+  return geo;
+}
+
+/** Camera-facing curved ribbon strip (position.x in [-1, 1], position.y in [0, 1]) for cilia/hairs. */
+function createRibbonTemplate(heightSegs = 2): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const indices: number[] = [];
+  for (let i = 0; i <= heightSegs; i++) {
+    const t = i / heightSegs;
+    positions.push(-1, t, 0, 1, t, 0);
+  }
+  for (let i = 0; i < heightSegs; i++) {
+    const a = i * 2;
+    const b = a + 1;
+    const c = a + 2;
+    const d = a + 3;
+    indices.push(a, b, c, b, d, c);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  return geo;
+}
+
 /**
  * Multi-strand fanned bumblebee hair tuft template (N curved ribbon strands per packed velvet dome).
  * Encodes side offset in position.x [-1, +1], strand parameter t in position.y [0..1],
@@ -189,7 +266,7 @@ function createFuzzTuftTemplate(strandCount = 5): THREE.BufferGeometry {
       const b = a + 1;
       const c = a + 2;
       const d = a + 3;
-      indices.push(a, c, b, b, c, d, a, b, c, b, d, c);
+      indices.push(a, c, b, b, c, d);
     }
   }
   const geo = new THREE.BufferGeometry();
@@ -208,7 +285,7 @@ export class HydraEngine {
   private readonly controls: OrbitControls;
   private readonly uniforms: HydraUniforms;
   private readonly lighting: StudioLightingController;
-  private readonly post: HydraPostPipeline;
+  private post: HydraPostPipeline;
   private readonly workerClient: GeometryWorkerClient;
   private readonly creatureGroup: THREE.Group;
   private readonly onStats?: (stats: HydraEngineStats) => void;
@@ -219,6 +296,7 @@ export class HydraEngine {
   private readonly beadMat: THREE.Material;
   private readonly hairMat: THREE.Material;
   private readonly tentacleMat: THREE.Material;
+  private readonly tentacleOpaqueMat: THREE.Material;
   private readonly scaleMat: THREE.Material;
   private readonly ocelliMat: THREE.Material;
   private readonly frillMat: THREE.Material;
@@ -226,6 +304,9 @@ export class HydraEngine {
   private readonly organDomeMat: THREE.Material;
   private readonly organFingerMat: THREE.Material;
   private readonly organFuzzMat: THREE.Material;
+  private readonly allowBackdrop: boolean;
+  private baseFov: number;
+  private userOrbited = false;
 
   // Active meshes
   private bodyMesh: THREE.Mesh | null = null;
@@ -300,6 +381,7 @@ export class HydraEngine {
     capabilities: RendererCapabilities,
     initialGenome: CreatureGenome,
     hdriBaseUrl: string,
+    workerClient: GeometryWorkerClient,
     onStats?: (stats: HydraEngineStats) => void,
     onError?: (error: Error) => void,
   ) {
@@ -313,21 +395,33 @@ export class HydraEngine {
     this.scene = new THREE.Scene();
     const width = Math.max(1, canvas.clientWidth || window.innerWidth);
     const height = Math.max(1, canvas.clientHeight || window.innerHeight);
+    const aspect = width / height;
+    this.baseFov = initialGenome.camera.fov;
 
-    this.camera = new THREE.PerspectiveCamera(initialGenome.camera.fov, width / height, 0.08, 120);
-    this.camera.position.set(...initialGenome.camera.position);
+    this.camera = new THREE.PerspectiveCamera(
+      computeEffectiveFov(this.baseFov, aspect),
+      aspect,
+      0.08,
+      120,
+    );
+    adaptCameraPosition(
+      initialGenome.camera.position,
+      initialGenome.camera.target,
+      aspect,
+      this.camera.position,
+    );
 
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.06;
     this.controls.minDistance = 1.35;
-    this.controls.maxDistance = 14;
+    this.controls.maxDistance = 16;
     this.controls.target.set(...initialGenome.camera.target);
     this.controls.update();
 
     this.uniforms = createHydraUniforms(initialGenome, capabilities.lod.radiusCompensation);
     this.lighting = new StudioLightingController(this.scene, renderer, this.uniforms, hdriBaseUrl);
-    this.lighting.setShadowQuality(capabilities.lod.tier === 'high' ? 2048 : 1024);
+    this.lighting.setShadowQuality(1024);
     this.lighting.syncDirectLights(initialGenome.lightingMode, initialGenome.lighting.roomTurn);
     void this.lighting.setEnvironment(initialGenome.lighting.hdri, initialGenome.lightingMode);
 
@@ -335,12 +429,13 @@ export class HydraEngine {
     this.scene.add(this.creatureGroup);
 
     this.controls.addEventListener('start', () => {
+      this.userOrbited = true;
       this.camGoalPos = null;
       this.camGoalTarget = null;
     });
 
     // Enable frosted gelatinous backdrop refraction whenever supported (full cinema quality on hardware GPUs & ultra mode)
-    const allowBackdrop =
+    this.allowBackdrop =
       capabilities.lod.tier === 'high' ||
       capabilities.lod.tier === 'medium' ||
       (!capabilities.isSoftwareRenderer &&
@@ -348,7 +443,10 @@ export class HydraEngine {
     this.bodyMat = createBodyMaterial(this.uniforms);
     this.beadMat = createBeadMaterial(this.uniforms);
     this.hairMat = createHairMaterial(this.uniforms);
-    this.tentacleMat = createTentacleMaterial(this.uniforms, allowBackdrop);
+    this.tentacleMat = createTentacleMaterial(this.uniforms, this.allowBackdrop);
+    this.tentacleOpaqueMat = this.allowBackdrop
+      ? createTentacleMaterial(this.uniforms, false)
+      : this.tentacleMat;
     this.scaleMat = createScaleMaterial(this.uniforms);
     this.ocelliMat = createOcelliMaterial(this.uniforms);
     this.frillMat = createFrillMaterial(this.uniforms);
@@ -365,12 +463,17 @@ export class HydraEngine {
       capabilities.lod,
     );
 
-    this.workerClient = new GeometryWorkerClient();
+    this.workerClient = workerClient;
     this.bindEvents();
     this.resize(width, height);
   }
 
   static async create(options: HydraEngineOptions): Promise<HydraEngine> {
+    // Overlap procedural geometry generation in Web Worker with WebGPU/WebGL2 initialization
+    const workerClient = new GeometryWorkerClient();
+    const predictedLod: LodProfile = predictInitialLod();
+    const prefetchedBuild = workerClient.build(options.initialGenome, predictedLod);
+
     const requested = resolveRequestedBackend(options.preferredBackend);
     const hasWebGpu = requested === 'webgl2' ? false : await detectWebGpuSupport();
     const forceWebGL = requested === 'webgl2' || !hasWebGpu;
@@ -379,6 +482,7 @@ export class HydraEngine {
       canvas: options.canvas,
       antialias: true,
       alpha: false,
+      powerPreference: 'high-performance',
       forceWebGL,
     });
 
@@ -392,6 +496,7 @@ export class HydraEngine {
         canvas: options.canvas,
         antialias: true,
         alpha: false,
+        powerPreference: 'high-performance',
         forceWebGL: true,
       });
       await renderer.init();
@@ -411,11 +516,24 @@ export class HydraEngine {
       capabilities,
       options.initialGenome,
       options.hdriBaseUrl ?? '',
+      workerClient,
       options.onStats,
       options.onError,
     );
 
-    await engine.rebuildGeometryImmediate(options.initialGenome);
+    if (predictedLod.tier === capabilities.lod.tier) {
+      const buffers = await prefetchedBuild;
+      if (buffers && !engine.disposed) {
+        engine.lastBuiltSignature = engine.geometrySignature(options.initialGenome);
+        engine.mountGeometryBuffers(buffers);
+        engine.lastStats = buffers.stats;
+        engine.emitStats();
+      } else {
+        await engine.rebuildGeometryImmediate(options.initialGenome);
+      }
+    } else {
+      await engine.rebuildGeometryImmediate(options.initialGenome);
+    }
     engine.start();
     return engine;
   }
@@ -445,22 +563,31 @@ export class HydraEngine {
 
     // Smoothly glide camera framing when switching to a preset with a different macro distance
     if (prev.presetId !== nextGenome.presetId && nextGenome.presetId !== null) {
+      this.userOrbited = false;
+      const adaptedPos = adaptCameraPosition(
+        nextGenome.camera.position,
+        nextGenome.camera.target,
+        this.camera.aspect,
+      );
       if (options?.immediate) {
-        this.camera.position.set(...nextGenome.camera.position);
+        this.camera.position.copy(adaptedPos);
         this.controls.target.set(...nextGenome.camera.target);
         this.controls.update();
         this.camGoalPos = null;
         this.camGoalTarget = null;
       } else {
-        this.camGoalPos = new THREE.Vector3(...nextGenome.camera.position);
+        this.camGoalPos = adaptedPos;
         this.camGoalTarget = new THREE.Vector3(...nextGenome.camera.target);
       }
     }
 
     if (prev.camera.fov !== nextGenome.camera.fov) {
-      this.camera.fov = nextGenome.camera.fov;
+      this.baseFov = nextGenome.camera.fov;
+      this.camera.fov = computeEffectiveFov(this.baseFov, this.camera.aspect);
       this.camera.updateProjectionMatrix();
     }
+
+    this.syncTentacleBackdropMaterial();
 
     const needsRebuild =
       !changedPaths ||
@@ -488,12 +615,14 @@ export class HydraEngine {
     target: [number, number, number] = [0, 0, 0],
     fov?: number,
   ): void {
+    this.userOrbited = true;
     this.camGoalPos = null;
     this.camGoalTarget = null;
     this.camera.position.set(pos[0], pos[1], pos[2]);
     this.controls.target.set(target[0], target[1], target[2]);
-    if (fov !== undefined && fov !== this.camera.fov) {
-      this.camera.fov = fov;
+    if (fov !== undefined && fov !== this.baseFov) {
+      this.baseFov = fov;
+      this.camera.fov = computeEffectiveFov(this.baseFov, this.camera.aspect);
       this.camera.updateProjectionMatrix();
     }
     this.controls.update();
@@ -518,6 +647,36 @@ export class HydraEngine {
 
   getGenome(): CreatureGenome {
     return this.genome;
+  }
+
+  /** Live-switch render quality tier ('high' = Ultra, 'medium' = Balanced, 'mobile' = Fast) without reload. */
+  setQualityTier(tier: GpuTier): void {
+    if (this.disposed || this.capabilities.gpuTier === tier) return;
+    const nextLod = getLodProfile(tier);
+    const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const nextDpr = Math.min(rawDpr, nextLod.maxDpr);
+
+    this.capabilities.gpuTier = tier;
+    this.capabilities.lod = nextLod;
+    this.capabilities.devicePixelRatio = nextDpr;
+    this.uniforms.radiusCompensation.value = nextLod.radiusCompensation;
+
+    this.renderer.setPixelRatio(nextDpr);
+    const width = Math.max(1, this.canvas.clientWidth || window.innerWidth);
+    const height = Math.max(1, this.canvas.clientHeight || window.innerHeight);
+    this.renderer.setSize(width, height, false);
+
+    this.post.dispose();
+    this.post = createPostPipeline(
+      this.renderer,
+      this.scene,
+      this.camera,
+      this.uniforms,
+      nextLod,
+    );
+
+    this.emitStats();
+    void this.rebuildGeometryImmediate(this.genome);
   }
 
   async captureFrame(options?: {
@@ -642,12 +801,22 @@ export class HydraEngine {
     return run;
   }
 
+  private syncTentacleBackdropMaterial(): void {
+    if (!this.tentacleMesh || !this.allowBackdrop) return;
+    const needsBackdrop = this.genome.optics.seeThrough > 0.02;
+    const desiredMat = needsBackdrop ? this.tentacleMat : this.tentacleOpaqueMat;
+    if (this.tentacleMesh.material !== desiredMat) {
+      this.tentacleMesh.material = desiredMat;
+    }
+  }
+
   private mountGeometryBuffers(buffers: CreatureGeometryBuffers): void {
     const swapMesh = (
       current: THREE.Mesh | null,
       geo: THREE.BufferGeometry | null,
       mat: THREE.Material,
-      shadows = false,
+      castShadow = false,
+      receiveShadow = castShadow,
     ): THREE.Mesh | null => {
       if (current) {
         this.creatureGroup.remove(current);
@@ -656,8 +825,8 @@ export class HydraEngine {
       if (!geo) return null;
       const mesh = new THREE.Mesh(geo, mat);
       mesh.frustumCulled = false;
-      mesh.castShadow = shadows;
-      mesh.receiveShadow = shadows;
+      mesh.castShadow = castShadow;
+      mesh.receiveShadow = receiveShadow;
       this.creatureGroup.add(mesh);
       return mesh;
     };
@@ -683,13 +852,18 @@ export class HydraEngine {
         buildOrganBodyGeometry(buffers.organ.body),
         this.organBodyMat,
         true,
+        true,
       );
+      // Packed velvet domes sit tightly embedded on organBodyMesh (which casts the full silhouette shadow)
+      // and carry exact baked contact AO + GTAO — skipping dome shadow casting cuts 300k shadow tris/frame
+      // while keeping full macroscopic shadow receiving!
       this.organDomeMesh = swapMesh(
         this.organDomeMesh,
         buffers.organ.domes.count > 0
           ? buildOrganInstancedGeometry(createCylTemplate(10, 6), buffers.organ.domes, 0.0)
           : null,
         this.organDomeMat,
+        false,
         true,
       );
       this.organFingerMesh = swapMesh(
@@ -699,6 +873,7 @@ export class HydraEngine {
           : null,
         this.organFingerMat,
         true,
+        true,
       );
       this.organFuzzMesh = swapMesh(
         this.organFuzzMesh,
@@ -706,6 +881,7 @@ export class HydraEngine {
           ? buildOrganInstancedGeometry(createFuzzTuftTemplate(5), buffers.organ.domes, 0.0)
           : null,
         this.organFuzzMat,
+        false,
         false,
       );
       return;
@@ -723,29 +899,37 @@ export class HydraEngine {
       buildBodyGeometry(buffers.body),
       this.bodyMat,
       enableShadows,
-    );
-
-    this.beadMesh = swapMesh(
-      this.beadMesh,
-      buffers.beads.count > 0
-        ? buildInstancedGeometry(
-            createCylTemplate(lod.beadSegments[0], lod.beadSegments[1]),
-            buffers.beads,
-          )
-        : null,
-      this.beadMat,
       enableShadows,
     );
 
+    // Analytical ray-sphere impostor quads (2 tris/bead vs 48 tris/bead): mathematically smooth spheres.
+    // Beads sit flush on bodyMesh (which casts the full silhouette shadow) and carry exact analytical
+    // bedAO + tuftAO — skipping bead shadow casting saves up to 2.8M shadow tris/frame while keeping full shadow receiving!
+    this.beadMesh = swapMesh(
+      this.beadMesh,
+      buffers.beads.count > 0
+        ? buildInstancedGeometry(createBillboardQuadTemplate(), buffers.beads)
+        : null,
+      this.beadMat,
+      false,
+      enableShadows,
+    );
+
+    // Camera-facing curved ribbons (4 tris/hair vs 24 tris/hair)
     this.hairMesh = swapMesh(
       this.hairMesh,
       buffers.beads.count > 0 && this.genome.appendages.hairLength > 0.01
-        ? buildInstancedGeometry(createCylTemplate(4, 3), buffers.beads)
+        ? buildInstancedGeometry(createRibbonTemplate(2), buffers.beads)
         : null,
       this.hairMat,
       false,
+      false,
     );
 
+    const activeTentacleMat =
+      this.allowBackdrop && this.genome.optics.seeThrough > 0.02
+        ? this.tentacleMat
+        : this.tentacleOpaqueMat;
     this.tentacleMesh = swapMesh(
       this.tentacleMesh,
       buffers.tentacles.count > 0
@@ -754,7 +938,8 @@ export class HydraEngine {
             buffers.tentacles,
           )
         : null,
-      this.tentacleMat,
+      activeTentacleMat,
+      false,
       false,
     );
 
@@ -765,6 +950,7 @@ export class HydraEngine {
         : null,
       this.scaleMat,
       enableShadows,
+      enableShadows,
     );
 
     this.ocelliMesh = swapMesh(
@@ -774,6 +960,7 @@ export class HydraEngine {
         : null,
       this.ocelliMat,
       enableShadows,
+      enableShadows,
     );
 
     this.frillMesh = swapMesh(
@@ -782,6 +969,7 @@ export class HydraEngine {
         ? buildInstancedGeometry(createSheetTemplate(10, 5), buffers.frills)
         : null,
       this.frillMat,
+      enableShadows,
       enableShadows,
     );
   }
@@ -805,7 +993,18 @@ export class HydraEngine {
   private cleanupListeners: () => void = () => {};
 
   resize(width: number, height: number): void {
-    this.camera.aspect = width / Math.max(1, height);
+    const aspect = width / Math.max(1, height);
+    this.camera.aspect = aspect;
+    this.camera.fov = computeEffectiveFov(this.baseFov, aspect);
+    if (!this.userOrbited) {
+      adaptCameraPosition(
+        this.genome.camera.position,
+        this.genome.camera.target,
+        aspect,
+        this.camera.position,
+      );
+      this.controls.update();
+    }
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height, false);
   }
@@ -1139,11 +1338,12 @@ export class HydraEngine {
       }
     }
 
-    for (const mat of [
+    for (const mat of new Set([
       this.bodyMat,
       this.beadMat,
       this.hairMat,
       this.tentacleMat,
+      this.tentacleOpaqueMat,
       this.scaleMat,
       this.ocelliMat,
       this.frillMat,
@@ -1151,7 +1351,7 @@ export class HydraEngine {
       this.organDomeMat,
       this.organFingerMat,
       this.organFuzzMat,
-    ]) {
+    ])) {
       mat.dispose();
     }
 

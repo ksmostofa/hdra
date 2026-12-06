@@ -39,12 +39,12 @@ export function getLodProfile(tier: GpuTier): LodProfile {
     case 'mobile':
       return {
         tier: 'mobile',
-        densityScale: 0.45,
-        radiusCompensation: 1.35,
-        maxBeads: 5_500,
-        maxBeadIterations: 42_000,
+        densityScale: 0.55,
+        radiusCompensation: 1.24,
+        maxBeads: 8_000,
+        maxBeadIterations: 60_000,
         tentacleSegments: [8, 14],
-        beadSegments: [5, 3],
+        beadSegments: [6, 4],
         maxDpr: 1.5,
         enableDof: false,
         enableBloom: false,
@@ -52,10 +52,10 @@ export function getLodProfile(tier: GpuTier): LodProfile {
     case 'medium':
       return {
         tier: 'medium',
-        densityScale: 0.72,
-        radiusCompensation: 1.16,
-        maxBeads: 11_000,
-        maxBeadIterations: 75_000,
+        densityScale: 0.78,
+        radiusCompensation: 1.12,
+        maxBeads: 20_000,
+        maxBeadIterations: 140_000,
         tentacleSegments: [12, 20],
         beadSegments: [6, 4],
         maxDpr: 1.75,
@@ -70,7 +70,7 @@ export function getLodProfile(tier: GpuTier): LodProfile {
         radiusCompensation: 1.0,
         maxBeads: 60_000,
         maxBeadIterations: 380_000,
-        tentacleSegments: [20, 32],
+        tentacleSegments: [14, 22],
         beadSegments: [8, 5],
         maxDpr: 2.0,
         enableDof: true,
@@ -95,15 +95,64 @@ export function resolveRequestedBackend(
 export async function detectWebGpuSupport(): Promise<boolean> {
   if (typeof navigator === 'undefined') return false;
   const nav = navigator as Navigator & {
-    gpu?: { requestAdapter: () => Promise<unknown | null> };
+    gpu?: { requestAdapter: (opts?: { powerPreference?: string }) => Promise<unknown | null> };
   };
   if (!nav.gpu) return false;
   try {
-    const adapter = await nav.gpu.requestAdapter();
+    const adapter = await nav.gpu.requestAdapter({ powerPreference: 'high-performance' });
     return adapter !== null;
   } catch {
     return false;
   }
+}
+
+export const QUALITY_STORAGE_KEY = 'hydra.quality';
+
+/** Normalizes user-facing quality names ('ultra' | 'balanced' | 'fast') and legacy tier names. */
+export function parseQualityTier(value: string | null | undefined): GpuTier | null {
+  switch (value?.toLowerCase()) {
+    case 'ultra':
+    case 'high':
+      return 'high';
+    case 'balanced':
+    case 'medium':
+      return 'medium';
+    case 'fast':
+    case 'mobile':
+      return 'mobile';
+    default:
+      return null;
+  }
+}
+
+/** Explicit quality request: `?quality=` URL param wins, then the persisted in-app toggle choice. */
+export function readRequestedQuality(): GpuTier | null {
+  if (typeof window === 'undefined') return null;
+  const fromUrl = parseQualityTier(new URLSearchParams(window.location.search).get('quality'));
+  if (fromUrl) return fromUrl;
+  try {
+    return parseQualityTier(window.localStorage?.getItem(QUALITY_STORAGE_KEY));
+  } catch {
+    return null;
+  }
+}
+
+/** Persists the in-app quality toggle choice so reloads keep it. */
+export function persistQualityPreference(tier: GpuTier): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage?.setItem(QUALITY_STORAGE_KEY, tier);
+  } catch {
+    // Storage unavailable (private mode); choice still applies for this session
+  }
+}
+
+/**
+ * Predicts the likely LOD profile synchronously before GPU init completes so geometry
+ * worker generation can overlap with WebGPU/WebGL2 initialization on cold start.
+ */
+export function predictInitialLod(): LodProfile {
+  return getLodProfile(readRequestedQuality() ?? 'high');
 }
 
 export function probeCapabilities(backend: RendererBackendKind): RendererCapabilities {
@@ -121,7 +170,7 @@ export function probeCapabilities(backend: RendererBackendKind): RendererCapabil
   if (typeof document !== 'undefined') {
     try {
       const probeCanvas = document.createElement('canvas');
-      const gl = probeCanvas.getContext('webgl2');
+      const gl = probeCanvas.getContext('webgl2', { powerPreference: 'high-performance' });
       if (gl) {
         if (backend === 'webgl2') {
           halfFloatColorBuffer = Boolean(
@@ -145,19 +194,20 @@ export function probeCapabilities(backend: RendererBackendKind): RendererCapabil
     }
   }
 
-  const qualityParam = isBrowser
-    ? new URLSearchParams(window.location.search).get('quality')?.toLowerCase()
-    : null;
-  const forceUltra = qualityParam === 'ultra';
-  const forceMedium = qualityParam === 'medium';
+  const requested = readRequestedQuality();
+  const forceUltra = requested === 'high';
+  const forceMedium = requested === 'medium';
+  const forceFast = requested === 'mobile';
 
   let gpuTier: GpuTier = 'high';
   if (forceMedium) {
     gpuTier = 'medium';
+  } else if (forceFast) {
+    gpuTier = 'mobile';
   } else if (!forceUltra) {
-    if (isSoftwareRenderer || isMobileUa || maxTextureSize <= 2048) {
+    if (isSoftwareRenderer || maxTextureSize <= 2048) {
       gpuTier = 'mobile';
-    } else if (backend === 'webgl2' && (!halfFloatColorBuffer || cores <= 4)) {
+    } else if (!isMobileUa && backend === 'webgl2' && (!halfFloatColorBuffer || cores <= 4)) {
       gpuTier = 'medium';
     }
   }
