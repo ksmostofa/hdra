@@ -421,9 +421,44 @@ export class HydraEngine {
       profile: [4.35, 0.25, 0.15],
     };
     const [x, y, z] = presets[preset];
-    this.camera.position.set(x, y, z);
-    this.controls.target.set(0, 0, 0);
+    this.setCameraPose([x, y, z], [0, 0, 0]);
+  }
+
+  setCameraPose(
+    pos: [number, number, number],
+    target: [number, number, number] = [0, 0, 0],
+    fov?: number,
+  ): void {
+    this.camGoalPos = null;
+    this.camGoalTarget = null;
+    this.camera.position.set(pos[0], pos[1], pos[2]);
+    this.controls.target.set(target[0], target[1], target[2]);
+    if (fov !== undefined && fov !== this.camera.fov) {
+      this.camera.fov = fov;
+      this.camera.updateProjectionMatrix();
+    }
     this.controls.update();
+  }
+
+  /** Pause or resume the live rAF loop for deterministic fixed-timestep frame capture. */
+  setManualRenderMode(enabled: boolean): void {
+    if (enabled) {
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+    } else if (this.rafId === null && !this.disposed) {
+      this.start();
+    }
+  }
+
+  /** Step simulation and render a single deterministic frame at exact `dt` seconds. */
+  stepAndRenderFrame(dt: number): void {
+    this.renderSingleFrame(dt);
+  }
+
+  getGenome(): CreatureGenome {
+    return this.genome;
   }
 
   async captureFrame(options?: {

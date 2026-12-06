@@ -72,6 +72,10 @@ export function App() {
   const skipNextEngineSyncRef = useRef(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
+  const hideUi =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('ui') === '0';
+
   const theme = genome.lightingMode === 'abyssal_dark' ? 'dark' : 'light';
 
   useEffect(() => {
@@ -201,6 +205,32 @@ export function App() {
         await new Promise((r) => setTimeout(r, 120));
         await engineRef.current?.waitForIdle();
       },
+      applyPatchSync: async (
+        patch: CreatureGenomePatch,
+        opts?: { immediate?: boolean },
+      ) => {
+        const engine = engineRef.current;
+        if (!engine) return;
+        const current = engine.getGenome();
+        const next = applyRevisionPatch(createGenomeSession(current), patch, {
+          source: 'system',
+        });
+        if (!next.ok) return;
+        skipNextEngineSyncRef.current = true;
+        commitPatch(patch, 'Sync patch');
+        engine.applyGenome(next.session.genome, next.merge.changedPaths, {
+          immediate: opts?.immediate ?? true,
+        });
+        await engine.waitForIdle();
+      },
+      playIntroUnfurl: () => engineRef.current?.playIntroUnfurl(),
+      setManualRenderMode: (enabled: boolean) => engineRef.current?.setManualRenderMode(enabled),
+      setCameraPose: (
+        pos: [number, number, number],
+        target?: [number, number, number],
+        fov?: number,
+      ) => engineRef.current?.setCameraPose(pos, target, fov),
+      stepAndRenderFrame: (dt: number) => engineRef.current?.stepAndRenderFrame(dt),
       waitForIdle: () => engineRef.current?.waitForIdle() ?? Promise.resolve(),
       setCameraPreset: (angle: 'front' | 'three_quarter' | 'macro' | 'top' | 'profile') =>
         engineRef.current?.setCameraPreset(angle),
@@ -421,6 +451,7 @@ export function App() {
       )}
 
       {/* Quiet top-left specimen whisper — zero visual clutter */}
+      {!hideUi && (
       <header className="pointer-events-none fixed top-5 left-5 flex items-center gap-2.5 text-xs">
         <span
           role="img"
@@ -441,9 +472,10 @@ export function App() {
           </span>
         )}
       </header>
+      )}
 
       {/* Tier 2: Sculpt Drawer — calm, restrained, high-impact controls */}
-      {drawerOpen && (
+      {!hideUi && drawerOpen && (
         <aside
           aria-label="Sculpt controls"
           className="hydra-glass fixed top-4 right-4 bottom-20 z-20 flex w-[276px] flex-col gap-5 overflow-y-auto rounded-2xl p-4 text-xs"
@@ -672,6 +704,7 @@ export function App() {
       )}
 
       {/* Tier 1: Quiet Floating Micro-Dock with Custom Species Popover (Zero Native <select>!) */}
+      {!hideUi && (
       <div
         ref={menuRef}
         className="fixed bottom-5 left-1/2 z-20 -translate-x-1/2"
@@ -830,6 +863,7 @@ export function App() {
           </button>
         </nav>
       </div>
+      )}
     </main>
   );
 }
