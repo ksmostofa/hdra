@@ -401,9 +401,27 @@ export function createBodyMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
 
   const hemTint = mix(u.secondaryAccentColor, vec3(1.0, 0.68, 0.84), float(0.45));
   const skirtColor = mix(u.accentColor, hemTint, hemBand.mul(0.55));
+
+  // Biological swimming-wing macro surface detail on nudibranch (Spanish-dancer translucent vein network + lace margin speckles!)
+  const wingDetailMask = isNudibranch.mul(smoothstep(0.42, 0.62, tEdge));
+  const veinNoiseA = mx_noise_vec3(positionGeometry.mul(vec3(16.0, 7.0, 16.0))).x;
+  const veinNoiseB = mx_noise_vec3(positionGeometry.mul(vec3(34.0, 14.0, 34.0))).y;
+  // Branching vascular translucent ribs running across the swimming skirt
+  const veinRidges = smoothstep(0.16, 0.0, abs(veinNoiseA.add(veinNoiseB.mul(0.42)))).mul(wingDetailMask);
+  // Fine organic cellular skin grain + bioluminescent rose-gold/violet lace margin spots near hem (tEdge > 0.78)
+  const cellGrain = mx_noise_vec3(positionGeometry.mul(48.0)).x.mul(0.5).add(0.5);
+  const marginSpots = smoothstep(0.62, 0.82, mx_noise_vec3(positionGeometry.mul(24.0)).z.mul(0.5).add(0.5))
+    .mul(smoothstep(0.76, 0.96, tEdge))
+    .mul(wingDetailMask);
+  const detailedSkirt = mix(
+    skirtColor.mul(mix(float(1.0), mix(float(0.86), float(1.14), cellGrain), wingDetailMask.mul(0.75))),
+    u.bodyColor.mul(1.12),
+    veinRidges.mul(0.38),
+  ).add(vec3(1.0, 0.84, 0.92).mul(marginSpots.mul(0.28)));
+
   const nudiBase = mix(
     mix(u.bodyColor, u.secondaryAccentColor, crestBand),
-    skirtColor,
+    detailedSkirt,
     skirtBand,
   ).mul(tintAttr.y);
 

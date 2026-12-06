@@ -34,6 +34,7 @@ import {
   createOrganBodyMaterial,
   createOrganDomeMaterial,
   createOrganFingerMaterial,
+  createOrganFuzzMaterial,
 } from './organ/sculptedMaterial.js';
 import { createPostPipeline, type HydraPostPipeline } from './post/pipeline.js';
 import {
@@ -84,6 +85,7 @@ function buildInstancedGeometry(
   const inst = new THREE.InstancedBufferGeometry();
   if (baseGeo.index) inst.setIndex(baseGeo.index.clone());
   inst.setAttribute('position', baseGeo.attributes.position!.clone());
+  if (baseGeo.attributes.normal) inst.setAttribute('normal', baseGeo.attributes.normal.clone());
   inst.setAttribute('root', new THREE.InstancedBufferAttribute(layer.root, 4));
   inst.setAttribute('reach', new THREE.InstancedBufferAttribute(layer.reach, 4));
   inst.setAttribute('tint', new THREE.InstancedBufferAttribute(layer.tint, 3));
@@ -128,6 +130,7 @@ function buildOrganInstancedGeometry(
   const inst = new THREE.InstancedBufferGeometry();
   if (baseGeo.index) inst.setIndex(baseGeo.index.clone());
   inst.setAttribute('position', baseGeo.attributes.position!.clone());
+  if (baseGeo.attributes.normal) inst.setAttribute('normal', baseGeo.attributes.normal.clone());
   inst.setAttribute('posRad', new THREE.InstancedBufferAttribute(layer.posRad, 4));
   inst.setAttribute('normalAo', new THREE.InstancedBufferAttribute(layer.normalAo, 4));
   inst.setAttribute('flowMix', new THREE.InstancedBufferAttribute(layer.flowMix, 4));
@@ -151,6 +154,48 @@ function createCylTemplate(radialSegs: number, heightSegs: number): THREE.Buffer
 function createSheetTemplate(wSegs: number, hSegs: number): THREE.BufferGeometry {
   const geo = new THREE.PlaneGeometry(1, 1, wSegs, hSegs);
   geo.translate(0, 0.5, 0);
+  return geo;
+}
+
+/**
+ * Multi-strand fanned bumblebee hair tuft template (N curved ribbon strands per packed velvet dome).
+ * Encodes side offset in position.x [-1, +1], strand parameter t in position.y [0..1],
+ * and per-strand unit splay aim direction in normal (x, y=outward, z).
+ */
+function createFuzzTuftTemplate(strandCount = 5): THREE.BufferGeometry {
+  const segs = 3;
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const indices: number[] = [];
+  const goldenAngle = 2.39996323;
+
+  for (let s = 0; s < strandCount; s++) {
+    const baseVert = positions.length / 3;
+    const az = s * goldenAngle;
+    const tilt = s === 0 ? 0.14 : 0.34 + (s / strandCount) * 0.42;
+    const dx = Math.cos(az) * Math.sin(tilt);
+    const dy = Math.cos(tilt);
+    const dz = Math.sin(az) * Math.sin(tilt);
+
+    for (let i = 0; i <= segs; i++) {
+      const t = i / segs;
+      for (const side of [-1, 1]) {
+        positions.push(side, t, 0);
+        normals.push(dx, dy, dz);
+      }
+    }
+    for (let i = 0; i < segs; i++) {
+      const a = baseVert + i * 2;
+      const b = a + 1;
+      const c = a + 2;
+      const d = a + 3;
+      indices.push(a, c, b, b, c, d, a, b, c, b, d, c);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setIndex(indices);
   return geo;
 }
 
@@ -180,6 +225,7 @@ export class HydraEngine {
   private readonly organBodyMat: THREE.Material;
   private readonly organDomeMat: THREE.Material;
   private readonly organFingerMat: THREE.Material;
+  private readonly organFuzzMat: THREE.Material;
 
   // Active meshes
   private bodyMesh: THREE.Mesh | null = null;
@@ -192,6 +238,7 @@ export class HydraEngine {
   private organBodyMesh: THREE.Mesh | null = null;
   private organDomeMesh: THREE.Mesh | null = null;
   private organFingerMesh: THREE.Mesh | null = null;
+  private organFuzzMesh: THREE.Mesh | null = null;
 
   private camGoalPos: THREE.Vector3 | null = null;
   private camGoalTarget: THREE.Vector3 | null = null;
@@ -297,6 +344,7 @@ export class HydraEngine {
     this.organBodyMat = createOrganBodyMaterial(this.uniforms);
     this.organDomeMat = createOrganDomeMaterial(this.uniforms);
     this.organFingerMat = createOrganFingerMaterial(this.uniforms);
+    this.organFuzzMat = createOrganFuzzMaterial(this.uniforms);
 
     this.post = createPostPipeline(
       renderer,
@@ -641,12 +689,21 @@ export class HydraEngine {
         this.organFingerMat,
         true,
       );
+      this.organFuzzMesh = swapMesh(
+        this.organFuzzMesh,
+        buffers.organ.domes.count > 0
+          ? buildOrganInstancedGeometry(createFuzzTuftTemplate(5), buffers.organ.domes, 0.0)
+          : null,
+        this.organFuzzMat,
+        false,
+      );
       return;
     }
 
     this.organBodyMesh = swapMesh(this.organBodyMesh, null, this.organBodyMat);
     this.organDomeMesh = swapMesh(this.organDomeMesh, null, this.organDomeMat);
     this.organFingerMesh = swapMesh(this.organFingerMesh, null, this.organFingerMat);
+    this.organFuzzMesh = swapMesh(this.organFuzzMesh, null, this.organFuzzMat);
 
     const enableShadows = this.genome.presetId !== 'abyssal-organism';
 
@@ -919,6 +976,7 @@ export class HydraEngine {
       this.organBodyMesh,
       this.organDomeMesh,
       this.organFingerMesh,
+      this.organFuzzMesh,
     ]) {
       if (mesh) {
         this.creatureGroup.remove(mesh);
@@ -937,6 +995,7 @@ export class HydraEngine {
       this.organBodyMat,
       this.organDomeMat,
       this.organFingerMat,
+      this.organFuzzMat,
     ]) {
       mat.dispose();
     }

@@ -242,6 +242,108 @@ export function createOrganDomeMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
 }
 
 // ---------------------------------------------------------------------------
+// 4. Organ Bumblebee Velvet-Pile Fuzz Layer (Multi-strand fine backlit bee hairs!)
+//    Carpets every packed velvet dome on Coral Velvet Cup & Saddle Disc in soft,
+//    glowing tactile bumblebee fur swaying with the Di-Octo / cloth-wave motion!
+// ---------------------------------------------------------------------------
+export function createOrganFuzzMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
+  const mat = new MeshSSSNodeMaterial();
+
+  const posRad = attribute('posRad', 'vec4'); // xyz seated root, w unit radius
+  const normAo = attribute('normalAo', 'vec4'); // xyz outward normal, w baked AO
+  const flowMix = attribute('flowMix', 'vec4'); // xyz tangent flow, w paletteMix [0..1]
+  const bentSeed = attribute('bentSeed', 'vec4'); // w personality seed
+  // Template encodes: position.x/z = local radial offset + splay, position.y = strand t [0..1],
+  // normal = strand tangent splay direction in local (sideA, outward, sideB) frame!
+  const strandDir = normalGeometry;
+
+  const isCup = smoothstep(4.5, 4.9, u.archetypeIndex); // 1 = extra plush bee-hair on coral velvet cup!
+  const seed = bentSeed.w;
+  const unfurl = staggeredUnfurl(u, seed);
+
+  const rootLocal = livingDeform(u, posRad.xyz);
+  const rootWorld = u.bodyMatrix.mul(vec4(rootLocal, 1.0)).xyz;
+  const outward = normalize(u.bodyMatrix.mul(vec4(normAo.xyz, 0.0)).xyz);
+  const flowW = normalize(u.bodyMatrix.mul(vec4(flowMix.xyz, 0.0)).xyz);
+  const sideA = normalize(flowW.sub(outward.mul(dot(flowW, outward))));
+  const sideB = cross(outward, sideA);
+
+  const unitScale = mix(float(0.72), float(1.42), clamp(u.beadSize.div(3.0), 0.0, 1.0));
+  const domeR = posRad.w.mul(unitScale).mul(unfurl);
+  const domeAspect = mix(float(1.14), mix(float(1.15), float(1.68), flowMix.w), isCup);
+
+  // Rotate each tuft azimuthally by per-dome seed so hairs fan organically in all directions
+  const rotAng = seed.mul(6.2831853);
+  const cR = cos(rotAng);
+  const sR = sin(rotAng);
+  const rx = strandDir.x.mul(cR).sub(strandDir.z.mul(sR));
+  const rz = strandDir.x.mul(sR).add(strandDir.z.mul(cR));
+  const hairAim = normalize(
+    sideA.mul(rx).add(sideB.mul(rz)).add(outward.mul(strandDir.y)),
+  );
+
+  // Anchor hair base directly on the dome surface crown + flank
+  const domeCenter = rootWorld.add(outward.mul(domeR.mul(mix(float(0.88), float(1.05), isCup))));
+  const hairBase = domeCenter.add(
+    sideA.mul(rx.mul(domeR.mul(0.85)))
+      .add(sideB.mul(rz.mul(domeR.mul(0.85))))
+      .add(outward.mul(strandDir.y.mul(domeR.mul(domeAspect).mul(0.88)))),
+  );
+
+  const t = clamp(positionGeometry.y, 0.0, 1.0); // [0..1] base to fine pointed bee-hair tip
+  const hairLen = domeR.mul(mix(float(0.95), float(2.55), isCup)).mul(mix(float(0.75), float(1.32), fract(seed.mul(17.3))));
+  const energy = motionScale(u);
+  const cupAz = atan(rootLocal.z, rootLocal.x);
+  const swayPhase = u.time.mul(2.15).sub(cupAz.mul(3.0)).add(seed.mul(6.28));
+  const hairSway = sideA
+    .mul(sin(swayPhase))
+    .add(sideB.mul(cos(swayPhase.mul(0.85))))
+    .mul(hairLen.mul(0.32))
+    .mul(t.mul(t))
+    .mul(energy);
+  const drag = wakeDrag(u, rootLocal, rootWorld, hairLen.mul(0.45)).mul(t.mul(t));
+
+  // Tapered fine bumblebee hair width (plump root -> silky needle tip)
+  const hairHalfW = domeR.mul(mix(float(0.06), float(0.095), isCup)).mul(float(1.0).sub(t.mul(0.88)));
+  const ribbonSide = normalize(cross(hairAim, outward.add(sideA.mul(0.25))));
+  const pos = hairBase
+    .add(hairAim.mul(t.mul(hairLen)))
+    .add(hairSway)
+    .add(drag)
+    .add(ribbonSide.mul(positionGeometry.x.mul(hairHalfW)));
+
+  const vT = t.toVarying();
+  const vMix = flowMix.w.toVarying();
+  const vBakedAO = normAo.w.toVarying();
+
+  // Warm backlit bumblebee hair tips: deep indigo-violet root -> soft luminous periwinkle-lavender plush fuzz tip!
+  const rootCol = mix(u.rootTone.mul(0.65), u.bodyColor.mul(0.75), vMix);
+  const tipCol = mix(u.secondaryAccentColor, vec3(0.82, 0.78, 1.0), float(0.42));
+  const albedo = mix(rootCol, tipCol, smoothstep(0.15, 0.92, vT));
+  const ao = clamp(mix(vBakedAO.mul(0.45), float(1.0), smoothstep(0.0, 0.75, vT)), 0.12, 1.0);
+
+  mat.colorNode = albedo.mul(multiBounceAO(ao, albedo));
+  mat.aoNode = ao;
+  mat.roughnessNode = float(0.88);
+  mat.clearcoatNode = float(0.0);
+  mat.sheenNode = tipCol.mul(0.95).mul(ao);
+  mat.sheenRoughnessNode = float(0.55);
+
+  // Soft backlit bee-fur glow through fine hair tips
+  mat.thicknessColorNode = tipCol.mul(ao).mul(mix(float(0.25), float(0.95), vT));
+  mat.thicknessDistortionNode = float(0.72);
+  mat.thicknessPowerNode = float(2.8);
+  mat.thicknessScaleNode = float(1.45);
+  mat.thicknessAmbientNode = float(0.28);
+  mat.thicknessAttenuationNode = float(1.2);
+
+  mat.positionNode = pos;
+  const vNorm = hairAim.toVarying();
+  mat.normalNode = transformNormalToView(vNorm);
+  return mat;
+}
+
+// ---------------------------------------------------------------------------
 // 3. Organ Sculpted Curved Finger Material
 //    - velvet_saddle_disc (Target 1/2): translucent smoky-umber -> honey-amber arching rim palisade
 //    - coral_velvet_cup   (Target 6L):  dense matte velvety coral-vermilion inner curtain

@@ -542,9 +542,9 @@ function buildNudibranchRibbon(
   _rng: SeededRng,
 ): { body: BodyMeshBuffers; sampler: SurfaceSampler } {
   const { anatomy } = genome;
-  const uSteps = 500; // Ultra-smooth Nyquist-safe resolution for 3-octave silky hyperbolic pleats
+  const uSteps = 560; // Ultra-fine Nyquist-safe resolution for biological gill-ribs + 3-octave silky hyperbolic pleats
   const tubeRadSegs = 28;
-  const skirtVSteps = 20;
+  const skirtVSteps = 22;
   const crestVSteps = 14;
 
   const spineLen = anatomy.spineLength;
@@ -659,11 +659,18 @@ function buildNudibranchRibbon(
         const v = iv / vSteps; // [0..1] root to outer ruffled margin
         const hyp = (Math.sinh(v * 2.15) / Math.sinh(2.15)) * ruffleDepth * env;
 
-        // Smooth non-self-intersecting hyperbolic pleats (gentle radial flare, lush out-of-plane waves!)
+        // Smooth non-self-intersecting hyperbolic pleats + sculpted radial gill-rib veining & delicate scalloped lace margin!
         const th1 = u * Math.PI * 2 * baseFreq + phaseShift + sideSign * 0.55;
         const th2 = u * Math.PI * 2 * (baseFreq * 1.88) + phaseShift * 1.65 + sideSign * 1.75;
         const th3 = u * Math.PI * 2 * (baseFreq * 2.95) + phaseShift * 2.4 + sideSign * 2.6;
-        const vein = Math.sin(u * Math.PI * 2 * (baseFreq * 4.2) + phaseShift) * 0.005 * v * env;
+        // Pronounced biological radial gill ribs + fine micro-fluting running root-to-edge along the swimming wings
+        const gillRib1 = Math.sin(u * Math.PI * 2 * (baseFreq * 4.5) + phaseShift) * 0.014 * Math.pow(v, 0.85) * env;
+        const gillRib2 = Math.sin(u * Math.PI * 2 * (baseFreq * 8.5) + phaseShift * 1.4) * 0.0045 * v * env;
+        const vein = gillRib1 + gillRib2;
+        // Scalloped biological outer lace hem along the swimming wing edge
+        const scallopEdge = isCrest
+          ? 0
+          : (0.5 + 0.5 * Math.sin(u * Math.PI * 2 * (baseFreq * 4.5) + phaseShift)) * 0.028 * Math.pow(v, 3.0) * env;
 
         const w1 = Math.sin(th1);
         const w2 = Math.sin(th2);
@@ -672,14 +679,15 @@ function buildNudibranchRibbon(
         const buckUp =
           (w1 * 0.135 * Math.pow(v, 1.05) +
             w2 * 0.055 * Math.pow(v, 1.55) +
-            w3 * (isCrest ? 0.012 : 0.024) * Math.pow(v, 2.25)) *
+            w3 * (isCrest ? 0.012 : 0.026) * Math.pow(v, 2.2)) *
             ampScale +
           vein;
         // Keep radial buckLat subtle (<= 22% of buckUp) so pleats NEVER self-fold or form V-kinks!
         const buckLat =
           (Math.cos(th1) * 0.026 * Math.pow(v, 1.15) +
             Math.cos(th2) * 0.011 * Math.pow(v, 1.65)) *
-          ampScale;
+            ampScale +
+          scallopEdge;
 
         // Clean geometric separation: inner crest arches UPWARD above the dorsal shoulder;
         // outer skirt sweeps gently OUTWARD & slightly downward -> ZERO intersection!
