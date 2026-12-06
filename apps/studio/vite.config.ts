@@ -25,7 +25,7 @@ function seoFiles(siteUrl: string): Plugin {
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, '.', 'VITE_');
-  const siteUrl = (env.VITE_SITE_URL ?? 'http://localhost:5173').replace(/\/$/, '');
+  const siteUrl = (env.VITE_SITE_URL ?? 'https://hdra.pages.dev').replace(/\/$/, '');
   return {
     plugins: [react(), tailwindcss(), seoFiles(siteUrl)],
     resolve: {
