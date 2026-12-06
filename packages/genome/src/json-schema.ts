@@ -57,6 +57,18 @@ export const ARCHETYPE_SPECS: readonly ArchetypeSpec[] = [
     summary: 'Repeating axial metameric segments with bristling spicules, pleated collars, and parapodia.',
     primaryAnatomyKeys: ['segmentCount', 'segmentTaper', 'collarFrill', 'parapodiaCount'],
   },
+  {
+    id: 'velvet_saddle_disc',
+    label: 'Velvet Saddle Disc',
+    summary: 'Smooth SDF bent saddle manifold packed with relaxed velvet felt domes and curved amber rim fingers.',
+    primaryAnatomyKeys: ['scale', 'oddness'],
+  },
+  {
+    id: 'coral_velvet_cup',
+    label: 'Coral Velvet Cup',
+    summary: 'Smooth SDF hollow undulating cup lined with coral fingers and a packed velvet-violet knobbed rim.',
+    primaryAnatomyKeys: ['scale', 'oddness'],
+  },
 ] as const;
 
 export const MACRO_DIAL_SPECS: readonly MacroDialSpec[] = [

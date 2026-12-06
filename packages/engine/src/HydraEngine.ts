@@ -1,0 +1,884 @@
+import {
+  classifyPathUpdate,
+  type CreatureGenome,
+} from '@hydra/genome';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { WebGPURenderer } from 'three/webgpu';
+import {
+  detectWebGpuSupport,
+  probeCapabilities,
+  resolveRequestedBackend,
+  type RendererBackendKind,
+  type RendererCapabilities,
+} from './capabilities.js';
+import { StudioLightingController } from './environment/studioLighting.js';
+import type {
+  BodyMeshBuffers,
+  CreatureGeometryBuffers,
+  InstanceLayerBuffers,
+} from './geometry/procedural.js';
+import { GeometryWorkerClient } from './geometry/workerClient.js';
+import {
+  createBeadMaterial,
+  createBodyMaterial,
+  createFrillMaterial,
+  createHairMaterial,
+  createOcelliMaterial,
+  createScaleMaterial,
+  createTentacleMaterial,
+} from './materials/bioOptics.js';
+import type { PackedUnitLayer } from './organ/packer.js';
+import type { SurfaceNetsMesh } from './organ/sdf.js';
+import {
+  createOrganBodyMaterial,
+  createOrganDomeMaterial,
+  createOrganFingerMaterial,
+} from './organ/sculptedMaterial.js';
+import { createPostPipeline, type HydraPostPipeline } from './post/pipeline.js';
+import {
+  createHydraUniforms,
+  stepUniformsToward,
+  syncUniformsFromGenome,
+  type HydraUniforms,
+} from './uniforms.js';
+
+export type CameraAnglePreset = 'front' | 'three_quarter' | 'macro' | 'top' | 'profile';
+
+export interface HydraEngineOptions {
+  canvas: HTMLCanvasElement;
+  initialGenome: CreatureGenome;
+  preferredBackend?: RendererBackendKind | 'auto';
+  hdriBaseUrl?: string;
+  onStats?: (stats: HydraEngineStats) => void;
+  onError?: (error: Error) => void;
+}
+
+export interface HydraEngineStats {
+  backend: RendererBackendKind;
+  gpuTier: RendererCapabilities['gpuTier'];
+  fps: number;
+  bodyVertices: number;
+  beadCount: number;
+  tentacleCount: number;
+  scaleCount: number;
+  ocelliCount: number;
+  frillCount: number;
+  buildMs: number;
+  rebuilding: boolean;
+}
+
+function handheldNoise(t: number, salt: number): number {
+  return (
+    Math.sin(t + salt * 1.7) * 0.5 +
+    Math.sin(t * 2.3 + salt * 2.9) * 0.3 +
+    Math.sin(t * 5.1 + salt * 4.3) * 0.14 +
+    Math.sin(t * 11.7 + salt * 6.1) * 0.06
+  );
+}
+
+function buildInstancedGeometry(
+  baseGeo: THREE.BufferGeometry,
+  layer: InstanceLayerBuffers,
+): THREE.InstancedBufferGeometry {
+  const inst = new THREE.InstancedBufferGeometry();
+  if (baseGeo.index) inst.setIndex(baseGeo.index.clone());
+  inst.setAttribute('position', baseGeo.attributes.position!.clone());
+  inst.setAttribute('root', new THREE.InstancedBufferAttribute(layer.root, 4));
+  inst.setAttribute('reach', new THREE.InstancedBufferAttribute(layer.reach, 4));
+  inst.setAttribute('tint', new THREE.InstancedBufferAttribute(layer.tint, 3));
+  inst.setAttribute('fork', new THREE.InstancedBufferAttribute(layer.fork, 4));
+  inst.setAttribute('budCentre', new THREE.InstancedBufferAttribute(layer.budCentre, 3));
+  inst.setAttribute('budAxis', new THREE.InstancedBufferAttribute(layer.budAxis, 3));
+  inst.instanceCount = layer.count;
+  baseGeo.dispose();
+  return inst;
+}
+
+function buildBodyGeometry(body: BodyMeshBuffers): THREE.BufferGeometry {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(body.position, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(body.normal, 3));
+  geo.setAttribute('tint', new THREE.BufferAttribute(body.tint, 3));
+  geo.setAttribute('budCentre', new THREE.BufferAttribute(body.budCentre, 3));
+  geo.setAttribute('budAxis', new THREE.BufferAttribute(body.budAxis, 3));
+  if (body.index) {
+    geo.setIndex(new THREE.BufferAttribute(body.index, 1));
+  }
+  return geo;
+}
+
+function buildOrganBodyGeometry(body: SurfaceNetsMesh): THREE.BufferGeometry {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(body.position, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(body.normal, 3));
+  geo.setAttribute('zones', new THREE.BufferAttribute(body.zones, 4));
+  geo.setAttribute('flow', new THREE.BufferAttribute(body.flow, 3));
+  geo.setAttribute('cavityAO', new THREE.BufferAttribute(body.cavityAO, 1));
+  geo.setAttribute('tint', new THREE.BufferAttribute(new Float32Array(body.vertexCount * 3), 3));
+  geo.setIndex(new THREE.BufferAttribute(body.index, 1));
+  return geo;
+}
+
+function buildOrganInstancedGeometry(
+  baseGeo: THREE.BufferGeometry,
+  layer: PackedUnitLayer,
+  accentChannel: number,
+): THREE.InstancedBufferGeometry {
+  const inst = new THREE.InstancedBufferGeometry();
+  if (baseGeo.index) inst.setIndex(baseGeo.index.clone());
+  inst.setAttribute('position', baseGeo.attributes.position!.clone());
+  inst.setAttribute('posRad', new THREE.InstancedBufferAttribute(layer.posRad, 4));
+  inst.setAttribute('normalAo', new THREE.InstancedBufferAttribute(layer.normalAo, 4));
+  inst.setAttribute('flowMix', new THREE.InstancedBufferAttribute(layer.flowMix, 4));
+  inst.setAttribute('bentSeed', new THREE.InstancedBufferAttribute(layer.bentSeed, 4));
+  const tintArr = new Float32Array(layer.count * 3);
+  if (accentChannel > 0) {
+    for (let i = 0; i < layer.count; i++) tintArr[i * 3] = accentChannel;
+  }
+  inst.setAttribute('tint', new THREE.InstancedBufferAttribute(tintArr, 3));
+  inst.instanceCount = layer.count;
+  baseGeo.dispose();
+  return inst;
+}
+
+function createCylTemplate(radialSegs: number, heightSegs: number): THREE.BufferGeometry {
+  const geo = new THREE.CylinderGeometry(1, 1, 1, radialSegs, heightSegs, true);
+  geo.translate(0, 0.5, 0);
+  return geo;
+}
+
+function createSheetTemplate(wSegs: number, hSegs: number): THREE.BufferGeometry {
+  const geo = new THREE.PlaneGeometry(1, 1, wSegs, hSegs);
+  geo.translate(0, 0.5, 0);
+  return geo;
+}
+
+export class HydraEngine {
+  readonly capabilities: RendererCapabilities;
+  private readonly canvas: HTMLCanvasElement;
+  private readonly renderer: WebGPURenderer;
+  private readonly scene: THREE.Scene;
+  private readonly camera: THREE.PerspectiveCamera;
+  private readonly controls: OrbitControls;
+  private readonly uniforms: HydraUniforms;
+  private readonly lighting: StudioLightingController;
+  private readonly post: HydraPostPipeline;
+  private readonly workerClient: GeometryWorkerClient;
+  private readonly creatureGroup: THREE.Group;
+  private readonly onStats?: (stats: HydraEngineStats) => void;
+  private readonly onError?: (error: Error) => void;
+
+  // Shared materials (compiled once, mutated at 0ms via GPU uniforms!)
+  private readonly bodyMat: THREE.Material;
+  private readonly beadMat: THREE.Material;
+  private readonly hairMat: THREE.Material;
+  private readonly tentacleMat: THREE.Material;
+  private readonly scaleMat: THREE.Material;
+  private readonly ocelliMat: THREE.Material;
+  private readonly frillMat: THREE.Material;
+  private readonly organBodyMat: THREE.Material;
+  private readonly organDomeMat: THREE.Material;
+  private readonly organFingerMat: THREE.Material;
+
+  // Active meshes
+  private bodyMesh: THREE.Mesh | null = null;
+  private beadMesh: THREE.Mesh | null = null;
+  private hairMesh: THREE.Mesh | null = null;
+  private tentacleMesh: THREE.Mesh | null = null;
+  private scaleMesh: THREE.Mesh | null = null;
+  private ocelliMesh: THREE.Mesh | null = null;
+  private frillMesh: THREE.Mesh | null = null;
+  private organBodyMesh: THREE.Mesh | null = null;
+  private organDomeMesh: THREE.Mesh | null = null;
+  private organFingerMesh: THREE.Mesh | null = null;
+
+  private camGoalPos: THREE.Vector3 | null = null;
+  private camGoalTarget: THREE.Vector3 | null = null;
+  private isFirstMount = true;
+
+  private genome: CreatureGenome;
+  private rafId: number | null = null;
+  private disposed = false;
+  private lastFrameTs = 0;
+  private fpsAccum = 0;
+  private fpsFrames = 0;
+  private currentFps = 60;
+  private rebuildTimer: ReturnType<typeof setTimeout> | null = null;
+  private isRebuilding = false;
+  private activeBuildPromise: Promise<void> = Promise.resolve();
+  private lastBuiltSignature = '';
+  private lastStats: CreatureGeometryBuffers['stats'] = {
+    bodyVertices: 0,
+    beadCount: 0,
+    tentacleCount: 0,
+    scaleCount: 0,
+    ocelliCount: 0,
+    frillCount: 0,
+    buildMs: 0,
+  };
+
+  // Living drift & wake state
+  private simTime = 0;
+  private turnAngle = 0;
+  private wakeQuat = new THREE.Quaternion();
+  private bodyQuat = new THREE.Quaternion();
+  private bodyEuler = new THREE.Euler();
+  private bodyPos = new THREE.Vector3();
+  private wakeY = 0;
+  private unitScale = new THREE.Vector3(1, 1, 1);
+
+  // Handheld micro-drift state
+  private handheldTime = 0;
+  private savedCamPos = new THREE.Vector3();
+  private savedCamQuat = new THREE.Quaternion();
+  private handheldOffset = new THREE.Vector3();
+
+  private resizeObserver: ResizeObserver | null = null;
+
+  private constructor(
+    canvas: HTMLCanvasElement,
+    renderer: WebGPURenderer,
+    capabilities: RendererCapabilities,
+    initialGenome: CreatureGenome,
+    hdriBaseUrl: string,
+    onStats?: (stats: HydraEngineStats) => void,
+    onError?: (error: Error) => void,
+  ) {
+    this.canvas = canvas;
+    this.renderer = renderer;
+    this.capabilities = capabilities;
+    this.genome = initialGenome;
+    this.onStats = onStats;
+    this.onError = onError;
+
+    this.scene = new THREE.Scene();
+    const width = Math.max(1, canvas.clientWidth || window.innerWidth);
+    const height = Math.max(1, canvas.clientHeight || window.innerHeight);
+
+    this.camera = new THREE.PerspectiveCamera(initialGenome.camera.fov, width / height, 0.08, 120);
+    this.camera.position.set(...initialGenome.camera.position);
+
+    this.controls = new OrbitControls(this.camera, canvas);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.06;
+    this.controls.minDistance = 1.35;
+    this.controls.maxDistance = 14;
+    this.controls.target.set(...initialGenome.camera.target);
+    this.controls.update();
+
+    this.uniforms = createHydraUniforms(initialGenome, capabilities.lod.radiusCompensation);
+    this.lighting = new StudioLightingController(this.scene, renderer, this.uniforms, hdriBaseUrl);
+    this.lighting.setShadowQuality(capabilities.lod.tier === 'high' ? 2048 : 1024);
+    this.lighting.syncDirectLights(initialGenome.lightingMode, initialGenome.lighting.roomTurn);
+    void this.lighting.setEnvironment(initialGenome.lighting.hdri, initialGenome.lightingMode);
+
+    this.creatureGroup = new THREE.Group();
+    this.scene.add(this.creatureGroup);
+
+    this.controls.addEventListener('start', () => {
+      this.camGoalPos = null;
+      this.camGoalTarget = null;
+    });
+
+    // Enable frosted gelatinous backdrop refraction whenever supported (full cinema quality on hardware GPUs & ultra mode)
+    const allowBackdrop =
+      capabilities.lod.tier === 'high' ||
+      capabilities.lod.tier === 'medium' ||
+      (!capabilities.isSoftwareRenderer &&
+        (capabilities.backend === 'webgpu' || capabilities.halfFloatColorBuffer));
+    this.bodyMat = createBodyMaterial(this.uniforms);
+    this.beadMat = createBeadMaterial(this.uniforms);
+    this.hairMat = createHairMaterial(this.uniforms);
+    this.tentacleMat = createTentacleMaterial(this.uniforms, allowBackdrop);
+    this.scaleMat = createScaleMaterial(this.uniforms);
+    this.ocelliMat = createOcelliMaterial(this.uniforms);
+    this.frillMat = createFrillMaterial(this.uniforms);
+    this.organBodyMat = createOrganBodyMaterial(this.uniforms);
+    this.organDomeMat = createOrganDomeMaterial(this.uniforms);
+    this.organFingerMat = createOrganFingerMaterial(this.uniforms);
+
+    this.post = createPostPipeline(
+      renderer,
+      this.scene,
+      this.camera,
+      this.uniforms,
+      capabilities.lod,
+    );
+
+    this.workerClient = new GeometryWorkerClient();
+    this.bindEvents();
+    this.resize(width, height);
+  }
+
+  static async create(options: HydraEngineOptions): Promise<HydraEngine> {
+    const requested = resolveRequestedBackend(options.preferredBackend);
+    const hasWebGpu = requested === 'webgl2' ? false : await detectWebGpuSupport();
+    const forceWebGL = requested === 'webgl2' || !hasWebGpu;
+
+    let renderer = new WebGPURenderer({
+      canvas: options.canvas,
+      antialias: true,
+      alpha: false,
+      forceWebGL,
+    });
+
+    let activeBackend: RendererBackendKind = forceWebGL ? 'webgl2' : 'webgpu';
+    try {
+      await renderer.init();
+    } catch {
+      // Seamless automatic fallback to WebGL2 if WebGPU adapter/device init fails
+      renderer.dispose();
+      renderer = new WebGPURenderer({
+        canvas: options.canvas,
+        antialias: true,
+        alpha: false,
+        forceWebGL: true,
+      });
+      await renderer.init();
+      activeBackend = 'webgl2';
+    }
+
+    const capabilities = probeCapabilities(activeBackend);
+    renderer.setPixelRatio(capabilities.devicePixelRatio);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.0;
+
+    const engine = new HydraEngine(
+      options.canvas,
+      renderer,
+      capabilities,
+      options.initialGenome,
+      options.hdriBaseUrl ?? '',
+      options.onStats,
+      options.onError,
+    );
+
+    await engine.rebuildGeometryImmediate(options.initialGenome);
+    engine.start();
+    return engine;
+  }
+
+  applyGenome(
+    nextGenome: CreatureGenome,
+    changedPaths?: readonly string[],
+    options?: { immediate?: boolean },
+  ): void {
+    const prev = this.genome;
+    this.genome = nextGenome;
+
+    // Live interactive edits glide smoothly via 60fps GPU spring; immediate sync used for still captures
+    if (options?.immediate) {
+      syncUniformsFromGenome(this.uniforms, nextGenome);
+      this.uniforms.morphProgress.value = 1.0;
+      this.lighting.syncDirectLights(nextGenome.lightingMode, nextGenome.lighting.roomTurn);
+    }
+
+    // Environment map swap only when HDRI or lightingMode changed
+    if (
+      prev.lighting.hdri !== nextGenome.lighting.hdri ||
+      prev.lightingMode !== nextGenome.lightingMode
+    ) {
+      void this.lighting.setEnvironment(nextGenome.lighting.hdri, nextGenome.lightingMode);
+    }
+
+    // Smoothly glide camera framing when switching to a preset with a different macro distance
+    if (prev.presetId !== nextGenome.presetId && nextGenome.presetId !== null) {
+      if (options?.immediate) {
+        this.camera.position.set(...nextGenome.camera.position);
+        this.controls.target.set(...nextGenome.camera.target);
+        this.controls.update();
+        this.camGoalPos = null;
+        this.camGoalTarget = null;
+      } else {
+        this.camGoalPos = new THREE.Vector3(...nextGenome.camera.position);
+        this.camGoalTarget = new THREE.Vector3(...nextGenome.camera.target);
+      }
+    }
+
+    if (prev.camera.fov !== nextGenome.camera.fov) {
+      this.camera.fov = nextGenome.camera.fov;
+      this.camera.updateProjectionMatrix();
+    }
+
+    const needsRebuild =
+      !changedPaths ||
+      changedPaths.some((p) => classifyPathUpdate(p) === 'geometry');
+
+    if (needsRebuild) {
+      this.scheduleGeometryRebuild(nextGenome);
+    }
+  }
+
+  setCameraPreset(preset: CameraAnglePreset): void {
+    const presets: Record<CameraAnglePreset, [number, number, number]> = {
+      front: [0, 0.25, 4.35],
+      three_quarter: [2.45, 1.15, 3.75],
+      macro: [1.35, 0.55, 2.05],
+      top: [0.1, 4.4, 0.9],
+      profile: [4.35, 0.25, 0.15],
+    };
+    const [x, y, z] = presets[preset];
+    this.camera.position.set(x, y, z);
+    this.controls.target.set(0, 0, 0);
+    this.controls.update();
+  }
+
+  async captureFrame(options?: {
+    format?: 'png' | 'webp';
+    angle?: CameraAnglePreset;
+  }): Promise<{ mimeType: 'image/png' | 'image/webp'; dataUrl: string; width: number; height: number }> {
+    const prevPos = this.camera.position.clone();
+    const prevTarget = this.controls.target.clone();
+    if (options?.angle) {
+      this.setCameraPreset(options.angle);
+    }
+    // Snap any in-flight spring morph cleanly before still frame export
+    syncUniformsFromGenome(this.uniforms, this.genome);
+    this.uniforms.morphProgress.value = 1.0;
+    this.lighting.syncDirectLights(this.genome.lightingMode, this.genome.lighting.roomTurn);
+    if (this.camGoalPos && this.camGoalTarget) {
+      this.camera.position.copy(this.camGoalPos);
+      this.controls.target.copy(this.camGoalTarget);
+      this.controls.update();
+      this.camGoalPos = null;
+      this.camGoalTarget = null;
+    }
+    this.controls.update();
+    this.post.updateFocus(this.camera.position.distanceTo(this.controls.target));
+    // Render twice synchronously so shadow maps, GTAO, and DoF reflect exact snapped uniforms
+    this.post.render();
+    this.post.render();
+    const mimeType = options?.format === 'webp' ? 'image/webp' : 'image/png';
+    const dataUrl = this.canvas.toDataURL(mimeType, 0.94);
+
+    if (options?.angle) {
+      this.camera.position.copy(prevPos);
+      this.controls.target.copy(prevTarget);
+      this.controls.update();
+    }
+    return {
+      mimeType,
+      dataUrl,
+      width: this.canvas.width,
+      height: this.canvas.height,
+    };
+  }
+
+  async waitForIdle(): Promise<void> {
+    // Loop until both any debounced timer and the newest in-flight worker build have completed
+    while (this.rebuildTimer || this.isRebuilding) {
+      if (this.rebuildTimer) {
+        clearTimeout(this.rebuildTimer);
+        this.rebuildTimer = null;
+        await this.rebuildGeometryImmediate(this.genome);
+      } else {
+        await this.activeBuildPromise;
+      }
+    }
+  }
+
+  private geometrySignature(genome: CreatureGenome): string {
+    return JSON.stringify({
+      seed: genome.seed,
+      archetype: genome.archetype,
+      surfaceModules: genome.surfaceModules,
+      complexity: genome.macro.complexity,
+      appendageDensity: genome.macro.appendageDensity,
+      anatomy: genome.anatomy,
+      appendages: {
+        tentacleCount: genome.appendages.tentacleCount,
+        forked: genome.appendages.forked,
+        forkedAgain: genome.appendages.forkedAgain,
+        lengthMin: genome.appendages.lengthMin,
+        lengthMax: genome.appendages.lengthMax,
+        lengthFrequency: genome.appendages.lengthFrequency,
+        bald: genome.appendages.bald,
+        baldPatches: genome.appendages.baldPatches,
+        seamFringe: genome.appendages.seamFringe,
+        thickness: genome.appendages.thickness,
+        beadSpacing: genome.appendages.beadSpacing,
+        beadScatter: genome.appendages.beadScatter,
+        scaleCount: genome.appendages.scaleCount,
+        scaleOverlap: genome.appendages.scaleOverlap,
+        ocelliCount: genome.appendages.ocelliCount,
+      },
+    });
+  }
+
+  private scheduleGeometryRebuild(genome: CreatureGenome): void {
+    const sig = this.geometrySignature(genome);
+    if (sig === this.lastBuiltSignature && !this.isRebuilding) return;
+    if (this.rebuildTimer) clearTimeout(this.rebuildTimer);
+    this.isRebuilding = true;
+    this.emitStats();
+    this.rebuildTimer = setTimeout(() => {
+      this.rebuildTimer = null;
+      void this.rebuildGeometryImmediate(genome);
+    }, 40);
+  }
+
+  private rebuildGeometryImmediate(genome: CreatureGenome): Promise<void> {
+    const sig = this.geometrySignature(genome);
+    this.lastBuiltSignature = sig;
+    this.isRebuilding = true;
+    this.emitStats();
+    let run!: Promise<void>;
+    run = (async () => {
+      try {
+        const buffers = await this.workerClient.build(genome, this.capabilities.lod);
+        if (!buffers || this.disposed) return;
+        this.mountGeometryBuffers(buffers);
+        this.lastStats = buffers.stats;
+      } finally {
+        if (this.activeBuildPromise === run) {
+          this.isRebuilding = false;
+          this.emitStats();
+        }
+      }
+    })();
+    this.activeBuildPromise = run;
+    return run;
+  }
+
+  private mountGeometryBuffers(buffers: CreatureGeometryBuffers): void {
+    const swapMesh = (
+      current: THREE.Mesh | null,
+      geo: THREE.BufferGeometry | null,
+      mat: THREE.Material,
+      shadows = false,
+    ): THREE.Mesh | null => {
+      if (current) {
+        this.creatureGroup.remove(current);
+        current.geometry.dispose();
+      }
+      if (!geo) return null;
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.frustumCulled = false;
+      mesh.castShadow = shadows;
+      mesh.receiveShadow = shadows;
+      this.creatureGroup.add(mesh);
+      return mesh;
+    };
+
+    const { lod } = this.capabilities;
+
+    if (!this.isFirstMount) {
+      this.uniforms.morphProgress.value = 0.08;
+    }
+    this.isFirstMount = false;
+
+    if (buffers.organ) {
+      this.bodyMesh = swapMesh(this.bodyMesh, null, this.bodyMat);
+      this.beadMesh = swapMesh(this.beadMesh, null, this.beadMat);
+      this.hairMesh = swapMesh(this.hairMesh, null, this.hairMat);
+      this.tentacleMesh = swapMesh(this.tentacleMesh, null, this.tentacleMat);
+      this.scaleMesh = swapMesh(this.scaleMesh, null, this.scaleMat);
+      this.ocelliMesh = swapMesh(this.ocelliMesh, null, this.ocelliMat);
+      this.frillMesh = swapMesh(this.frillMesh, null, this.frillMat);
+
+      this.organBodyMesh = swapMesh(
+        this.organBodyMesh,
+        buildOrganBodyGeometry(buffers.organ.body),
+        this.organBodyMat,
+        true,
+      );
+      this.organDomeMesh = swapMesh(
+        this.organDomeMesh,
+        buffers.organ.domes.count > 0
+          ? buildOrganInstancedGeometry(createCylTemplate(10, 6), buffers.organ.domes, 0.0)
+          : null,
+        this.organDomeMat,
+        true,
+      );
+      this.organFingerMesh = swapMesh(
+        this.organFingerMesh,
+        buffers.organ.fingers.count > 0
+          ? buildOrganInstancedGeometry(createCylTemplate(12, 14), buffers.organ.fingers, 1.0)
+          : null,
+        this.organFingerMat,
+        true,
+      );
+      return;
+    }
+
+    this.organBodyMesh = swapMesh(this.organBodyMesh, null, this.organBodyMat);
+    this.organDomeMesh = swapMesh(this.organDomeMesh, null, this.organDomeMat);
+    this.organFingerMesh = swapMesh(this.organFingerMesh, null, this.organFingerMat);
+
+    const enableShadows = this.genome.presetId !== 'abyssal-organism';
+
+    this.bodyMesh = swapMesh(
+      this.bodyMesh,
+      buildBodyGeometry(buffers.body),
+      this.bodyMat,
+      enableShadows,
+    );
+
+    this.beadMesh = swapMesh(
+      this.beadMesh,
+      buffers.beads.count > 0
+        ? buildInstancedGeometry(
+            createCylTemplate(lod.beadSegments[0], lod.beadSegments[1]),
+            buffers.beads,
+          )
+        : null,
+      this.beadMat,
+      enableShadows,
+    );
+
+    this.hairMesh = swapMesh(
+      this.hairMesh,
+      buffers.beads.count > 0 && this.genome.appendages.hairLength > 0.01
+        ? buildInstancedGeometry(createCylTemplate(4, 3), buffers.beads)
+        : null,
+      this.hairMat,
+      false,
+    );
+
+    this.tentacleMesh = swapMesh(
+      this.tentacleMesh,
+      buffers.tentacles.count > 0
+        ? buildInstancedGeometry(
+            createCylTemplate(lod.tentacleSegments[0], lod.tentacleSegments[1]),
+            buffers.tentacles,
+          )
+        : null,
+      this.tentacleMat,
+      false,
+    );
+
+    this.scaleMesh = swapMesh(
+      this.scaleMesh,
+      buffers.scales.count > 0
+        ? buildInstancedGeometry(createSheetTemplate(4, 5), buffers.scales)
+        : null,
+      this.scaleMat,
+      enableShadows,
+    );
+
+    this.ocelliMesh = swapMesh(
+      this.ocelliMesh,
+      buffers.ocelli.count > 0
+        ? buildInstancedGeometry(createCylTemplate(18, 10), buffers.ocelli)
+        : null,
+      this.ocelliMat,
+      enableShadows,
+    );
+
+    this.frillMesh = swapMesh(
+      this.frillMesh,
+      buffers.frills.count > 0
+        ? buildInstancedGeometry(createSheetTemplate(10, 5), buffers.frills)
+        : null,
+      this.frillMat,
+      enableShadows,
+    );
+  }
+
+  private bindEvents(): void {
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const { width, height } = entry.contentRect;
+          if (width > 0 && height > 0) this.resize(width, height);
+        }
+      });
+      this.resizeObserver.observe(this.canvas);
+    }
+
+    this.cleanupListeners = () => {
+      this.resizeObserver?.disconnect();
+    };
+  }
+
+  private cleanupListeners: () => void = () => {};
+
+  resize(width: number, height: number): void {
+    this.camera.aspect = width / Math.max(1, height);
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(width, height, false);
+  }
+
+  private start(): void {
+    this.lastFrameTs = performance.now();
+    const tick = (now: number) => {
+      if (this.disposed) return;
+      const dt = Math.min((now - this.lastFrameTs) / 1000, 1 / 20);
+      this.lastFrameTs = now;
+
+      this.fpsAccum += dt;
+      this.fpsFrames++;
+      if (this.fpsAccum >= 0.5) {
+        this.currentFps = Math.round(this.fpsFrames / this.fpsAccum);
+        this.fpsAccum = 0;
+        this.fpsFrames = 0;
+        this.emitStats();
+      }
+
+      try {
+        this.renderSingleFrame(dt);
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        console.error('[HydraEngine] render error:', error);
+        this.onError?.(error);
+        this.disposed = true;
+        return;
+      }
+      this.rafId = requestAnimationFrame(tick);
+    };
+    this.rafId = requestAnimationFrame(tick);
+  }
+
+  private renderSingleFrame(dt: number): void {
+    const paused = this.genome.motion.paused;
+    const energy = 0.12 + this.genome.macro.motionEnergy * 1.6;
+
+    // Snappy 60fps GPU spring smoothing for Mutate, Sculpt knobs, Light↔Dark studio swaps, and organic unfurl!
+    if (dt > 0) {
+      stepUniformsToward(this.uniforms, this.genome, dt, 8.5);
+      this.lighting.syncDirectLights(this.genome.lightingMode, this.genome.lighting.roomTurn, dt);
+
+      if (this.uniforms.morphProgress.value < 0.999) {
+        const mAlpha = 1 - Math.exp(-dt * 6.8);
+        this.uniforms.morphProgress.value += (1.0 - this.uniforms.morphProgress.value) * mAlpha;
+        if (this.uniforms.morphProgress.value > 0.998) this.uniforms.morphProgress.value = 1.0;
+      }
+
+      if (this.camGoalPos && this.camGoalTarget) {
+        const cAlpha = 1 - Math.exp(-dt * 6.0);
+        this.camera.position.lerp(this.camGoalPos, cAlpha);
+        this.controls.target.lerp(this.camGoalTarget, cAlpha);
+        if (this.camera.position.distanceTo(this.camGoalPos) < 0.015) {
+          this.camera.position.copy(this.camGoalPos);
+          this.controls.target.copy(this.camGoalTarget);
+          this.camGoalPos = null;
+          this.camGoalTarget = null;
+        }
+      }
+    }
+
+    if (!paused && dt > 0) {
+      const clampedDt = Math.min(dt, 1 / 30);
+      this.simTime += clampedDt;
+      this.uniforms.time.value = this.simTime;
+      this.turnAngle += this.genome.motion.turn * clampedDt * energy;
+
+      const bobY = 0.05 * Math.sin(this.simTime * 0.5);
+      this.bodyEuler.set(
+        0.1 * Math.sin(this.simTime * 0.23),
+        this.turnAngle,
+        0.08 * Math.sin(this.simTime * 0.31),
+      );
+      this.bodyQuat.setFromEuler(this.bodyEuler);
+      this.uniforms.bodyMatrix.value.compose(
+        this.bodyPos.set(0, bobY, 0),
+        this.bodyQuat,
+        this.unitScale,
+      );
+
+      const lag = 1 - Math.exp(-clampedDt / 0.35);
+      this.wakeQuat.slerp(this.bodyQuat, lag);
+      this.wakeY += (bobY - this.wakeY) * lag;
+      this.uniforms.wakeMatrix.value.compose(
+        this.bodyPos.set(0, this.wakeY, 0),
+        this.wakeQuat,
+        this.unitScale,
+      );
+    }
+
+    this.controls.update();
+
+    // Subtle organic handheld camera drift (restored immediately after render so OrbitControls stays clean)
+    const hh = this.genome.camera.handheld;
+    let appliedHandheld = false;
+    if (hh > 0.001) {
+      if (!paused) {
+        this.handheldTime += dt * this.genome.camera.handheldSpeed;
+      }
+      const t = this.handheldTime * 1.4;
+      this.savedCamPos.copy(this.camera.position);
+      this.savedCamQuat.copy(this.camera.quaternion);
+      appliedHandheld = true;
+
+      this.camera.rotateX(handheldNoise(t, 1) * 0.003 * hh);
+      this.camera.rotateY(handheldNoise(t * 1.13, 2) * 0.003 * hh);
+      this.camera.rotateZ(handheldNoise(t * 0.87, 3) * 0.0015 * hh);
+      this.handheldOffset
+        .set(
+          handheldNoise(t * 0.71, 4),
+          handheldNoise(t * 0.93, 5),
+          handheldNoise(t * 0.59, 6) * 0.5,
+        )
+        .multiplyScalar(0.007 * hh)
+        .applyQuaternion(this.camera.quaternion);
+      this.camera.position.add(this.handheldOffset);
+    }
+
+    this.post.updateFocus(this.camera.position.distanceTo(this.controls.target));
+    this.post.render();
+
+    if (appliedHandheld) {
+      this.camera.position.copy(this.savedCamPos);
+      this.camera.quaternion.copy(this.savedCamQuat);
+    }
+  }
+
+  private emitStats(): void {
+    this.onStats?.({
+      backend: this.capabilities.backend,
+      gpuTier: this.capabilities.gpuTier,
+      fps: this.currentFps,
+      ...this.lastStats,
+      rebuilding: this.isRebuilding,
+    });
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+    if (this.rebuildTimer) clearTimeout(this.rebuildTimer);
+    this.cleanupListeners();
+    this.workerClient.dispose();
+    this.controls.dispose();
+    this.lighting.dispose();
+    this.post.dispose();
+
+    for (const mesh of [
+      this.bodyMesh,
+      this.beadMesh,
+      this.hairMesh,
+      this.tentacleMesh,
+      this.scaleMesh,
+      this.ocelliMesh,
+      this.frillMesh,
+      this.organBodyMesh,
+      this.organDomeMesh,
+      this.organFingerMesh,
+    ]) {
+      if (mesh) {
+        this.creatureGroup.remove(mesh);
+        mesh.geometry.dispose();
+      }
+    }
+
+    for (const mat of [
+      this.bodyMat,
+      this.beadMat,
+      this.hairMat,
+      this.tentacleMat,
+      this.scaleMat,
+      this.ocelliMat,
+      this.frillMat,
+      this.organBodyMat,
+      this.organDomeMat,
+      this.organFingerMat,
+    ]) {
+      mat.dispose();
+    }
+
+    this.renderer.dispose();
+  }
+}

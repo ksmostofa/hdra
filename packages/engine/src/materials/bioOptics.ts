@@ -1,0 +1,985 @@
+import * as THREE from 'three';
+import { MeshSSSNodeMaterial } from 'three/webgpu';
+import {
+  Fn,
+  abs,
+  atan,
+  attribute,
+  clamp,
+  cos,
+  cross,
+  dot,
+  exp,
+  float,
+  floor,
+  fract,
+  fwidth,
+  length,
+  luminance,
+  max,
+  min,
+  mix,
+  mx_noise_vec3,
+  normalGeometry,
+  normalView,
+  normalize,
+  positionGeometry,
+  positionViewDirection,
+  pow,
+  screenUV,
+  select,
+  sin,
+  smoothstep,
+  sqrt,
+  transformNormalToView,
+  vec2,
+  vec3,
+  vec4,
+  viewportMipTexture,
+} from 'three/tsl';
+import type { HydraUniforms } from '../uniforms.js';
+
+const NORM_RADIUS = 1.1;
+const DEG2RAD = Math.PI / 180;
+
+/**
+ * Rodrigues' rotation around unit axis `axis` by angle `angle` (radians).
+ */
+function rotateAroundAxis(v: any, axis: any, angle: any): any {
+  const c = cos(angle);
+  const s = sin(angle);
+  return v
+    .mul(c)
+    .add(cross(axis, v).mul(s))
+    .add(axis.mul(dot(axis, v)).mul(c.oneMinus()));
+}
+
+/**
+ * Multi-bounce colored ambient occlusion approximation (Jimenez et al.).
+ */
+function multiBounceAO(ao: any, albedo: any): any {
+  const a = albedo.mul(2.0404).sub(0.3324);
+  const b = albedo.mul(-4.7951).add(0.6417);
+  const c = albedo.mul(2.7552).add(0.6903);
+  return max(ao, a.mul(ao).add(b).mul(ao).add(c).mul(ao));
+}
+
+/**
+ * Travelling fluid-wave field driving living biological undulation across all archetypes.
+ */
+function createWaveField(u: HydraUniforms, worldPos: any) {
+  const az = u.waveFrom.mul(DEG2RAD);
+  const tilt = u.waveTilt.mul(DEG2RAD);
+  const heading = vec3(cos(tilt).mul(cos(az)), sin(tilt), cos(tilt).mul(sin(az)));
+  const rise = vec3(
+    sin(tilt).negate().mul(cos(az)),
+    cos(tilt),
+    sin(tilt).negate().mul(sin(az)),
+  );
+  const hinge = vec3(sin(az), 0.0, cos(az).negate());
+  const progress = clamp(dot(worldPos, heading).div(NORM_RADIUS * 2.0).add(0.5), 0.0, 1.0);
+  // Centered at 1.0 around macroMotionEnergy = 0.55 for exact baseline parity
+  const energy = mix(float(0.12), float(1.72), u.macroMotionEnergy);
+  const amp = mix(float(1.0), u.waveFade.oneMinus(), progress).mul(u.wave).mul(energy);
+
+  return {
+    heading,
+    rise,
+    hinge,
+    knock(phaseDelay: any) {
+      const cycle = u.time
+        .mul(u.waveSpeed)
+        .sub(progress.mul(u.waveFronts))
+        .sub(phaseDelay);
+      const frac = fract(cycle);
+      const accent = (c: any) =>
+        mix(float(1.0), u.waveAccent.oneMinus(), fract(floor(c).mul(0.5)).mul(2.0));
+      const smoothAlong = sin(frac.mul(Math.PI * 2.0));
+      const punchAlong = sin(frac.mul(Math.PI * 2.0 * 1.5)).mul(exp(frac.mul(-5.0)));
+      return {
+        along: mix(smoothAlong, punchAlong, u.wavePunch).mul(amp).mul(accent(cycle)),
+        up: cos(frac.mul(Math.PI * 2.0))
+          .mul(u.wavePunch.oneMinus())
+          .mul(amp)
+          .mul(accent(cycle.sub(0.25)))
+          .mul(0.35),
+      };
+    },
+  };
+}
+
+/**
+ * Per-bud / per-point kinematic wave deformation matching Theo's baseline + ribbon swim.
+ */
+function createBodyMotion(u: HydraUniforms, worldPos: any) {
+  const wf = createWaveField(u, worldPos);
+  const k = wf.knock(float(0.0));
+  const radial = smoothstep(NORM_RADIUS * 0.15, NORM_RADIUS, length(worldPos)).mul(u.budWave);
+  const upAxis = vec3(0.0, 1.0, 0.0);
+  const axisMask = (idx: number) => clamp(abs(u.budAxis.sub(idx)).oneMinus(), 0.0, 1.0);
+
+  const rHinge = k.along.mul(radial).mul(axisMask(0));
+  const rRise = k.up.mul(2.0).mul(radial).mul(axisMask(0));
+  const rUp = k.along.mul(radial).mul(axisMask(2));
+  const rHead = k.along.mul(radial).mul(axisMask(3));
+
+  const spinGlobal = (v: any) =>
+    rotateAroundAxis(
+      rotateAroundAxis(
+        rotateAroundAxis(rotateAroundAxis(v, wf.hinge, rHinge), wf.rise, rRise),
+        upAxis,
+        rUp,
+      ),
+      wf.heading,
+      rHead,
+    );
+
+  const budCentreWorld = u.bodyMatrix.mul(vec4(attribute('budCentre', 'vec3'), 1.0)).xyz;
+  const budAxisWorld = u.bodyMatrix.mul(vec4(attribute('budAxis', 'vec3'), 0.0)).xyz;
+  const localSpin = createWaveField(u, budCentreWorld)
+    .knock(float(0.0))
+    .along.mul(u.budWave)
+    .mul(2.0)
+    .mul(axisMask(1));
+
+  // Extra sinuous ribbon swim undulation when archetype is nudibranch_ribbon (1) or segmented (3)
+  const isSwimming = smoothstep(0.5, 1.0, clamp(abs(u.archetypeIndex.sub(1.0)).oneMinus(), 0.0, 1.0))
+    .add(smoothstep(0.5, 1.0, clamp(abs(u.archetypeIndex.sub(3.0)).oneMinus(), 0.0, 1.0)))
+    .clamp(0.0, 1.0);
+  const swimWave = sin(worldPos.x.mul(2.8).sub(u.time.mul(1.8)))
+    .mul(0.065)
+    .mul(u.ribbonSwim)
+    .mul(isSwimming);
+  const swimOffset = vec3(0.0, swimWave, swimWave.mul(0.55));
+
+  return {
+    point(p: any) {
+      return spinGlobal(budCentreWorld.add(rotateAroundAxis(p.sub(budCentreWorld), budAxisWorld, localSpin)))
+        .add(swimOffset);
+    },
+    direction(d: any): any {
+      return normalize(spinGlobal(rotateAroundAxis(d, budAxisWorld, localSpin)));
+    },
+  };
+}
+
+/**
+ * Shared instance anchor frame for tentacles, beads, hairs, scales, ocelli, and frills.
+ */
+function createInstanceFrame(u: HydraUniforms) {
+  const rootAttr = attribute('root', 'vec4');
+  const reachAttr = attribute('reach', 'vec4');
+  const rootStill = u.bodyMatrix.mul(vec4(rootAttr.xyz, 1.0)).xyz;
+  const motion = createBodyMotion(u, rootStill);
+  const rootNow = motion.point(rootStill);
+  const rotDir = (d: any) => motion.direction(u.bodyMatrix.mul(vec4(d, 0.0)).xyz);
+  const outward = rotDir(reachAttr.xyz);
+  const refAxis = select(abs(reachAttr.y).lessThan(0.9), vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0));
+  const rawAcross: any = rotDir(cross(reachAttr.xyz, refAxis));
+  const acrossA: any = normalize(rawAcross.sub(outward.mul(dot(rawAcross, outward))));
+  const acrossB: any = cross(outward, acrossA);
+
+  return {
+    root: rootAttr,
+    personality: rootAttr.w,
+    length: reachAttr.w,
+    rootStill,
+    rootNow,
+    outward,
+    acrossA,
+    acrossB,
+  };
+}
+
+/**
+ * Procedural warm/cool pigment patches + per-bud variation + root darkening.
+ * Exact full-strength calibration for rich organic depth (plum roots, mottled patches).
+ */
+function computePigmentTone(
+  u: HydraUniforms,
+  samplePos: any,
+  budCentre: any,
+  rootFade: any = float(0.0),
+  personality?: any,
+) {
+  const patchNoise = mx_noise_vec3(samplePos.mul(u.tonePatchSize)).x.mul(1.6).mul(u.tonePatches);
+  const budRand = fract(sin(dot(budCentre, vec3(12.9898, 78.233, 37.719)).add(1.7)).mul(43758.5453))
+    .mul(2.0)
+    .sub(1.0);
+  const ownRand = personality
+    ? fract(personality.mul(17.31)).mul(2.0).sub(1.0).mul(u.toneOwn)
+    : float(0.0);
+
+  const shift = clamp(
+    patchNoise.add(budRand.mul(u.toneBuds)).add(ownRand),
+    -1.0,
+    1.0,
+  ).toVarying();
+
+  const warmCool = mix(vec3(1.0), u.warmTone, max(shift, 0.0)).mul(
+    mix(vec3(1.0), u.coolTone, max(shift.negate(), 0.0)),
+  );
+  const rootFactor = clamp(rootFade.oneMinus(), 0.0, 1.0);
+  const rootTint = mix(vec3(1.0), u.rootTone, rootFactor.mul(rootFactor).mul(u.toneRoot));
+  return warmCool.mul(rootTint);
+}
+
+/**
+ * Procedural cellular organic micro-dirt / pigment speckles along tentacles.
+ * Uses immutable `positionGeometry` so cylinder circumference angle is never corrupted by `positionNode`.
+ */
+function computeMicroSpeckles(u: HydraUniforms, distAlong: any, radiusRef: any, personality: any) {
+  const angleU = atan(positionGeometry.z, positionGeometry.x).div(Math.PI * 2.0);
+  const layer = (cols: number, seedOffset: number) => {
+    const vCoord = distAlong.div(radiusRef.mul((Math.PI * 2.0) / cols));
+    const cell = vec2(angleU.mul(cols), vCoord);
+    const id = floor(cell);
+    const f = fract(cell);
+    const h = fract(
+      sin(dot(id, vec2(127.1, 311.7)).add(personality.mul(91.3)).add(seedOffset)).mul(43758.5453),
+    );
+    const present = select(h.lessThan(u.dirt.mul(0.3)), float(1.0), float(0.0));
+    const center = vec2(fract(h.mul(1731.7)), fract(h.mul(4173.3))).mul(0.6).add(0.2);
+    const stretch = vec2(
+      mix(float(1.0), float(3.0), pow(fract(h.mul(733.1)), 3.0)),
+      mix(float(1.0), float(3.0), pow(fract(h.mul(919.7)), 3.0)),
+    );
+    const rad = u.dirtSize.mul(mix(float(0.4), float(1.0), fract(h.mul(271.9))));
+    const d = length(f.sub(center).mul(stretch));
+    const aaFade = smoothstep(rad, rad.mul(3.0), fwidth(vCoord));
+    return smoothstep(rad.mul(0.5), rad, d).oneMinus().mul(present).mul(aaFade.oneMinus());
+  };
+  const mask = max(layer(6, 0.0), layer(15, 57.3));
+  return mix(vec3(1.0), u.dirtTone, mask);
+}
+
+function baseAlbedoFromTint(u: HydraUniforms, tintXY: any): any {
+  return mix(u.bodyColor, u.accentColor, clamp(tintXY.x, 0.0, 1.0)).mul(tintXY.y);
+}
+
+function tuftAO(u: HydraUniforms, tuftDensity: any): any {
+  return exp(max(tuftDensity.sub(0.25), 0.0).mul(u.tuftShade).negate());
+}
+
+/**
+ * Unified Dual-Calibrated Bio-Optical Material Factory.
+ * Preserves 1:1 matte velvet fidelity on bead/hair/body shells while enabling
+ * physical SSS, Beer-Lambert absorption, thin-film iridescence, wet clearcoat,
+ * and energy-conserving Fresnel rim glow on translucent/glossy structures.
+ */
+function buildBioOpticalMaterial(
+  u: HydraUniforms,
+  albedo: any,
+  accentMask: any,
+  ao: any,
+  thicknessMask: any = float(1.0),
+  knobMask: any = float(0.0),
+  toneColor: any = vec3(1.0),
+  overrides?: {
+    roughness?: any;
+    clearcoat?: any;
+    clearcoatRoughness?: any;
+    iridescence?: any;
+    sheenBoost?: any;
+    matteShell?: boolean;
+  },
+): MeshSSSNodeMaterial {
+  const mat = new MeshSSSNodeMaterial();
+  const byAccent = (a: any, b: any) => mix(a, b, clamp(accentMask, 0.0, 1.0));
+
+  const baseRough = overrides?.roughness ?? byAccent(u.roughness, u.accentRoughness);
+  const baseCoat = overrides?.clearcoat ?? byAccent(u.clearcoat, u.accentClearcoat);
+  const baseCoatRough =
+    overrides?.clearcoatRoughness ?? byAccent(u.clearcoatRoughness, u.accentClearcoatRoughness);
+
+  if (overrides?.matteShell) {
+    // Respect exact matte velvet finish (zero forced wetness gloss or disco-ball iridescence)
+    mat.roughnessNode = clamp(baseRough, 0.02, 1.0);
+    mat.clearcoatNode = clamp(baseCoat, 0.0, 1.0);
+    mat.clearcoatRoughnessNode = clamp(baseCoatRough, 0.02, 1.0);
+  } else {
+    // Center macroWetness around 0.62 -> 1.0x multiplier so preset calibration stays exact
+    const wetCoatMul = mix(float(0.45), float(1.34), u.macroWetness);
+    const wetRoughMul = mix(float(1.31), float(0.81), u.macroWetness);
+    const knob = knobMask.mul(byAccent(u.knobGloss, u.accentKnobGloss));
+    mat.roughnessNode = clamp(baseRough.mul(wetRoughMul), 0.0, 1.0);
+    mat.clearcoatNode = clamp(mix(baseCoat.mul(wetCoatMul), float(1.0), knob), 0.0, 1.0);
+    mat.clearcoatRoughnessNode = clamp(mix(baseCoatRough, float(0.04), knob), 0.02, 1.0);
+  }
+
+  // Subtle porcelain / velvet sheen (0 when porcelainSheen == 0)
+  const sheenVal = clamp(u.porcelainSheen.add(overrides?.sheenBoost ?? float(0.0)), 0.0, 1.0);
+  mat.sheenNode = mix(vec3(1.0), albedo, 0.45).mul(sheenVal.mul(0.48));
+  mat.sheenRoughnessNode = float(0.5);
+
+  // Physical thin-film interference iridescence (strictly 0 on matte velvet shells unless overridden)
+  const iridAmount =
+    overrides?.iridescence !== undefined
+      ? clamp(overrides.iridescence, 0.0, 1.0)
+      : overrides?.matteShell
+        ? float(0.0)
+        : clamp(u.iridescence.mul(mix(float(0.55), float(1.45), u.macroIridescence)), 0.0, 1.0);
+  mat.iridescenceNode = iridAmount;
+  mat.iridescenceIORNode = u.iridescenceIOR;
+  mat.iridescenceThicknessNode = u.iridescenceThickness;
+
+  // Beer-Lambert volumetric absorption deepens saturated colors gracefully in Light Studio
+  const beerFactor = exp(
+    vec3(1.0).sub(clamp(albedo, 0.04, 0.99)).mul(u.absorptionDepth).mul(thicknessMask).mul(-0.2),
+  );
+  const studioColor = mix(albedo, albedo.mul(beerFactor), u.isLightStudio.mul(0.42));
+
+  mat.colorNode = studioColor.mul(multiBounceAO(ao, studioColor));
+  mat.aoNode = ao;
+
+  // Subsurface scattering: exact 1.0x parity in Abyssal Dark, softened in Light Studio
+  const sssGain = mix(float(0.35), float(1.16), u.macroTranslucency);
+  mat.thicknessColorNode = studioColor.mul(ao).mul(thicknessMask).mul(sssGain);
+  mat.thicknessDistortionNode = u.sssDistortion;
+  mat.thicknessPowerNode = u.sssPower;
+  mat.thicknessScaleNode = u.sssScale.mul(mix(float(1.0), float(0.55), u.isLightStudio));
+  mat.thicknessAmbientNode = u.sssAmbient.mul(mix(float(1.0), float(0.55), u.isLightStudio));
+  mat.thicknessAttenuationNode = u.sssAttenuation;
+
+  // Dual-calibrated Fresnel rim & core translucency glow with gentle HDR knee (preserves crisp tips, never clips white!)
+  const ndotv = abs(dot(normalView, positionViewDirection));
+  const fresnel = pow(clamp(float(1.0).sub(ndotv), 0.0, 1.0), byAccent(u.edgePower, u.accentEdgePower));
+  const rimTint = mix(studioColor, toneColor, byAccent(u.jellyWhite, u.accentJellyWhite));
+  const glowEnergy = fresnel
+    .mul(byAccent(u.edgeGlow, u.accentEdgeGlow))
+    .add(byAccent(u.innerGlow, u.accentInnerGlow));
+  const modeAttenuation = mix(float(1.0), float(0.14), u.isLightStudio);
+  const rawEmissive = rimTint.mul(glowEnergy).mul(thicknessMask).mul(ao).mul(modeAttenuation);
+  mat.emissiveNode = rawEmissive.div(rawEmissive.add(2.6)).mul(2.6);
+
+  return mat;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Body Core Material
+// ---------------------------------------------------------------------------
+export function createBodyMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
+  const tintAttr = attribute('tint', 'vec3');
+  const shut = tuftAO(u, tintAttr.z);
+  const tone = computePigmentTone(u, positionGeometry, attribute('budCentre', 'vec3'));
+
+  // Nudibranch ribbon (archetypeIndex == 1) supports 3-stop biological mantle pigmentation:
+  // dorsal bodyColor (0.0) -> glossy iridescent secondaryAccentColor crest (0.48) -> creamy accentColor skirt (1.0)
+  const isNudibranch = smoothstep(
+    0.5,
+    1.0,
+    clamp(abs(u.archetypeIndex.sub(1.0)).oneMinus(), 0.0, 1.0),
+  );
+  const tEdge = clamp(tintAttr.x, 0.0, 1.0);
+  const crestBand = smoothstep(0.14, 0.45, tEdge).mul(smoothstep(0.52, 0.82, tEdge).oneMinus());
+  const skirtBand = smoothstep(0.48, 0.84, tEdge);
+
+  const nudiBase = mix(
+    mix(u.bodyColor, u.secondaryAccentColor, crestBand),
+    u.accentColor,
+    skirtBand,
+  ).mul(tintAttr.y);
+  const standardBase = baseAlbedoFromTint(u, tintAttr.xy);
+  const albedo = mix(standardBase, nudiBase, isNudibranch).mul(tone).mul(shut);
+
+  // Glossy metallic-sheen inner ruffle crest on nudibranch; velvety matte core everywhere else
+  const crestIrid = isNudibranch.mul(crestBand).mul(u.iridescence).mul(1.35);
+  const bodyRough = mix(
+    u.beadRoughness,
+    mix(u.accentRoughness, float(0.14), crestBand),
+    isNudibranch.mul(smoothstep(0.12, 0.45, tEdge)),
+  );
+  const bodyCoat = mix(
+    u.beadClearcoat,
+    mix(u.accentClearcoat, float(0.92), crestBand),
+    isNudibranch.mul(smoothstep(0.12, 0.45, tEdge)),
+  );
+  const bodyCoatRough = mix(
+    u.beadClearcoatRoughness,
+    mix(u.accentClearcoatRoughness, float(0.16), crestBand),
+    isNudibranch.mul(smoothstep(0.12, 0.45, tEdge)),
+  );
+
+  // AO: Theo uses `shut * 0.5` on colonies (deep dark inner core), while nudibranch/coral bodies keep full lit mantle
+  const bodyAO = mix(shut.mul(0.5), shut.mul(0.75).add(0.25).clamp(0.0, 1.0), isNudibranch);
+
+  const mat = buildBioOpticalMaterial(
+    u,
+    albedo,
+    tintAttr.x,
+    bodyAO,
+    mix(float(0.4), float(0.72), isNudibranch),
+    float(0.0),
+    tone,
+    {
+      roughness: bodyRough,
+      clearcoat: bodyCoat,
+      clearcoatRoughness: bodyCoatRough,
+      iridescence: crestIrid,
+      matteShell: true,
+    },
+  );
+
+  const worldPos = u.bodyMatrix.mul(vec4(positionGeometry, 1.0)).xyz;
+  const motion = createBodyMotion(u, worldPos);
+  mat.positionNode = motion.point(worldPos);
+  const worldNorm = motion.direction(u.bodyMatrix.mul(vec4(normalGeometry, 0.0)).xyz).toVarying();
+  mat.normalNode = transformNormalToView(worldNorm);
+  mat.clearcoatNormalNode = transformNormalToView(worldNorm);
+  return mat;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Micro-Beads & Cilia Shared Frame
+// ---------------------------------------------------------------------------
+/**
+ * Staggered cubic ease-out unfurl envelope driven by `u.morphProgress` [0..1].
+ * At morphProgress === 1.0, evaluates identically to 1.0 (zero steady-state impact).
+ */
+function unfurlFactor(u: HydraUniforms, personality: any): any {
+  const localT = clamp(u.morphProgress.mul(1.42).sub(personality.mul(0.42)), 0.0, 1.0);
+  const inv = localT.oneMinus();
+  return float(1.0).sub(inv.mul(inv).mul(inv));
+}
+
+function createBeadFrame(u: HydraUniforms) {
+  const frame = createInstanceFrame(u);
+  const tintAttr = attribute('tint', 'vec3');
+  const tone = computePigmentTone(
+    u,
+    frame.root.xyz,
+    attribute('budCentre', 'vec3'),
+    float(0.0),
+    frame.personality,
+  );
+  const paint = baseAlbedoFromTint(u, tintAttr.xy).mul(tone);
+  const unfurl = unfurlFactor(u, frame.personality);
+  const radius = frame.length.mul(0.5).mul(u.beadSize).mul(unfurl);
+  const wf = createWaveField(u, frame.rootStill);
+  const k = wf.knock(float(0.0));
+  const lean = wf.heading.mul(k.along).add(wf.rise.mul(k.up)).mul(u.beadWave);
+  const standing: any = normalize(frame.outward.add(lean));
+  const ringA: any = normalize(frame.acrossA.sub(standing.mul(dot(frame.acrossA, standing))));
+  const ring = ringA.mul(positionGeometry.x).add(cross(ringA, standing).mul(positionGeometry.z));
+  const shut = tuftAO(u, tintAttr.z).toVarying();
+
+  return {
+    own: frame.personality,
+    tint: tintAttr,
+    tone,
+    paint,
+    radius,
+    foot: frame.rootNow,
+    lean,
+    standing,
+    ringA,
+    ring,
+    shut,
+  };
+}
+
+export function createBeadMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
+  const b = createBeadFrame(u);
+  const theta = positionGeometry.y.mul(Math.PI);
+  const c = cos(theta).negate();
+  const s = sin(theta);
+  const sphereCenter = b.foot.add(b.standing.mul(b.radius));
+  const surfNorm = b.ring.mul(s).add(b.standing.mul(c));
+  // depthFromCrown: 0 at top of bead (y=1, c=+1), 2*radius at foot (y=0, c=-1)
+  // Spec-compliant WebGL2 + WebGPU smoothstep (edge0 < edge1)!
+  const depthFromCrown = c.oneMinus().mul(b.radius);
+  const bedAO = mix(
+    u.shadeFloor,
+    float(1.0),
+    smoothstep(0.1, 0.62, depthFromCrown.mul(9.0)).oneMinus(),
+  );
+
+  const mat = buildBioOpticalMaterial(
+    u,
+    b.paint.mul(b.shut),
+    b.tint.x,
+    bedAO.mul(b.shut),
+    float(1.0),
+    float(0.0),
+    b.tone,
+    {
+      roughness: u.beadRoughness,
+      clearcoat: u.beadClearcoat,
+      clearcoatRoughness: u.beadClearcoatRoughness,
+      matteShell: true,
+    },
+  );
+
+  mat.positionNode = sphereCenter.add(surfNorm.mul(b.radius));
+  const vNorm = surfNorm.toVarying();
+  mat.normalNode = transformNormalToView(vNorm);
+  mat.clearcoatNormalNode = transformNormalToView(vNorm);
+  return mat;
+}
+
+export function createHairMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
+  const b = createBeadFrame(u);
+  const t = positionGeometry.y;
+  const hLen = b.radius.mul(u.hairLength);
+  const hGirth = b.radius.mul(u.hairGirth).mul(t.oneMinus());
+  const curlAng = fract(b.own.mul(91.7)).mul(Math.PI * 2.0);
+  const bendDir = b.ringA
+    .mul(cos(curlAng))
+    .add(cross(b.ringA, b.standing).mul(sin(curlAng)))
+    .mul(0.45)
+    .add(b.lean.mul(0.6));
+
+  const spinePos = b.foot
+    .add(b.standing.mul(b.radius.mul(1.9)))
+    .add(b.standing.mul(t).add(bendDir.mul(t).mul(t)).mul(hLen));
+
+  const mat = buildBioOpticalMaterial(
+    u,
+    b.paint.mul(b.shut),
+    b.tint.x,
+    b.shut,
+    float(1.0),
+    float(0.0),
+    b.tone,
+    {
+      roughness: u.beadRoughness,
+      clearcoat: u.beadClearcoat,
+      clearcoatRoughness: u.beadClearcoatRoughness,
+      matteShell: true,
+    },
+  );
+
+  mat.positionNode = spinePos.add(b.ring.mul(hGirth));
+  const vNorm = b.ring.toVarying();
+  mat.normalNode = transformNormalToView(vNorm);
+  mat.clearcoatNormalNode = transformNormalToView(vNorm);
+  return mat;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Forking Translucent Tentacles / Cerata Material (Hero Layer)
+// ---------------------------------------------------------------------------
+export function createTentacleMaterial(
+  u: HydraUniforms,
+  enableBackdropTransmission = true,
+): MeshSSSNodeMaterial {
+  const f = createInstanceFrame(u);
+  const tintAttr = attribute('tint', 'vec3');
+  const forkAttr = attribute('fork', 'vec4');
+  const unfurl = unfurlFactor(u, f.personality);
+  const effLength = f.length.mul(unfurl);
+
+  // Non-uniform lengthwise parameterization concentrating segments at rounded tip knob
+  // Uses immutable `positionGeometry.y` so fragment stage reads exact [0..1] template coord!
+  const seg = positionGeometry.y.oneMinus().mul(32.0);
+  const knobLen = min(effLength.mul(0.4), u.knobLength);
+  const knobT = clamp(seg.div(12.0), 0.0, 1.0);
+  const shaftT = clamp(seg.sub(12.0).div(20.0), 0.0, 1.0);
+  const distFromTip = pow(knobT, 1.5)
+    .mul(knobLen)
+    .add(effLength.sub(knobLen).mul(float(1.0).sub(pow(shaftT.oneMinus(), 1.5))));
+  const distFromRoot = effLength.sub(distFromTip);
+  const tAlong = distFromRoot.div(max(effLength, 0.001));
+
+  // Fluid wake + organic turbulence sway (zero hover-morphing!)
+  const wakeVel = u.wakeMatrix.mul(vec4(f.root.xyz, 1.0)).xyz.sub(f.rootStill).mul(2.0);
+  const inwardDot = min(dot(wakeVel, f.outward), 0.0);
+  const swirl = mx_noise_vec3(
+    f.rootNow.mul(0.3).add(vec3(0.0, u.time.mul(0.22), u.time.mul(0.1))),
+  );
+  const swayVec = wakeVel
+    .sub(f.outward.mul(inwardDot).mul(0.85))
+    .add(swirl.mul(u.sway));
+
+  const forkDir = (ang: any) => f.acrossA.mul(cos(ang)).add(f.acrossB.mul(sin(ang)));
+  const dir1 = forkDir(forkAttr.y);
+  const dir2 = forkDir(forkAttr.w);
+
+  const wf = createWaveField(u, f.rootStill);
+  const phaseSpan = mix(float(0.32), float(0.12), u.wavePunch);
+  const waveAt = (s: any) => {
+    const k = wf.knock(s.mul(phaseSpan));
+    const tipBoost = pow(s, u.waveTips.mul(2.0).add(1.0)).mul(u.waveTips.add(1.0));
+    return wf.heading.mul(k.along).add(wf.rise.mul(k.up)).mul(tipBoost);
+  };
+
+  const evalSpine = Fn(([s]: [any]) => {
+    const branchBias = (splitT: any) => max(s.sub(splitT), 0.0).div(max(s, 0.01));
+    const forkOffset = dir1
+      .mul(branchBias(forkAttr.x))
+      .add(dir2.mul(branchBias(forkAttr.z)).mul(0.8));
+
+    const wSpeed = u.time.mul(f.personality.mul(0.5).add(0.9));
+    const wSeed = f.personality.mul(40.0);
+    const wriggleVec = f.acrossA
+      .mul(sin(s.mul(3.2).sub(wSpeed).add(wSeed)))
+      .add(f.acrossB.mul(sin(s.mul(2.6).sub(wSpeed.mul(0.8)).add(wSeed.mul(1.7)))));
+
+    const bend = swayVec
+      .mul(s)
+      .add(waveAt(s))
+      .add(wriggleVec.mul(s).mul(u.wriggle));
+    const aim = f.outward
+      .add(bend.mul(u.stiff.oneMinus()))
+      .add(forkOffset.mul(u.forkSpread));
+    return f.rootNow.sub(f.outward.mul(0.01)).add(normalize(aim).mul(s.mul(effLength)));
+  });
+
+  // Spec-compliant WebGL2 + WebGPU smoothstep (edge0 < edge1)!
+  const rootSpan = max(min(f.length.mul(0.35), 0.14), 0.001);
+  const rootFlare = smoothstep(float(0.0), rootSpan, distFromRoot).oneMinus();
+  const spinePt: any = evalSpine(tAlong);
+  const stepDir: any = normalize((evalSpine(tAlong.add(0.05)) as any).sub(spinePt));
+  const tangent: any = normalize(mix(stepDir, f.outward, rootFlare));
+  const ringU: any = normalize(f.acrossA.sub(tangent.mul(dot(f.acrossA, tangent))));
+  const ringV: any = cross(ringU, tangent);
+  const radialDir = ringU.mul(positionGeometry.x).add(ringV.mul(positionGeometry.z));
+
+  const rootBulb = rootFlare.mul(rootFlare).mul(0.35).add(1.0);
+  const shaftTaper = mix(float(1.0), u.shaft, smoothstep(0.0, 0.5, tAlong));
+  const forkTaper = mix(float(1.0), float(0.86), smoothstep(forkAttr.x, forkAttr.x.add(0.12), tAlong));
+  // Spec-compliant knobMask: 1.0 near tip (distFromTip <= knobLen * 0.5), 0.0 below knobLen
+  const knobMask = smoothstep(knobLen.mul(0.5), max(knobLen, 0.002), distFromTip).oneMinus();
+  const capT = clamp(distFromTip.div(max(knobLen.mul(0.4), 0.001)).oneMinus(), 0.0, 1.0);
+  const capRound = sqrt(max(float(1.0).sub(capT.mul(capT)), 0.0001));
+
+  const radius = mix(shaftTaper.mul(forkTaper), float(1.0), knobMask)
+    .mul(rootBulb)
+    .mul(capRound)
+    .mul(f.personality.mul(0.4).add(0.8))
+    .mul(mix(float(1.0), u.accentGirth, clamp(tintAttr.x, 0.0, 1.0)))
+    .mul(u.thickness)
+    .mul(u.radiusCompensation)
+    .mul(float(0.18).add(unfurl.mul(0.82)));
+
+  // Smooth organic webbed fork crotches
+  const forkWebbing = (splitT: any, fDir: any, scale: number) => {
+    const back = fDir.negate();
+    const sep = max(tAlong.sub(splitT), 0.0).mul(f.length).mul(u.forkSpread).mul(scale);
+    const facing = max(dot(radialDir, back), 0.0);
+    const webRange = radius.mul(4.0).mul(u.forkWeb).add(1e-5);
+    const webFade = smoothstep(webRange.mul(0.25), webRange, sep).oneMinus();
+    const stretchAmt = max(
+      sep.mul(1.15).mul(pow(facing, 0.4)).sub(radius.mul(facing)),
+      0.0,
+    ).mul(webFade);
+    return {
+      stretch: back.mul(stretchAmt),
+      flatten: back.mul(facing).mul(clamp(stretchAmt.div(radius.add(1e-5)), 0.0, 1.0)).mul(0.85),
+    };
+  };
+
+  const web1 = forkWebbing(forkAttr.x, dir1, 1.0);
+  const web2 = forkWebbing(forkAttr.z, dir2, 0.8);
+
+  // Opalescent spectral tinting + micro-speckles
+  const vDist = distFromRoot.toVarying();
+  const vAlong = tAlong.toVarying();
+  const vKnob = knobMask.toVarying();
+
+  const tone = computePigmentTone(
+    u,
+    f.root.xyz,
+    attribute('budCentre', 'vec3'),
+    vAlong,
+    f.personality,
+  ).mul(computeMicroSpeckles(u, vDist, u.thickness, f.personality));
+
+  let opalShift: any = vec3(1.0);
+  let backdropColor: any = null;
+  if (enableBackdropTransmission) {
+    // True mipmapped viewport capture so cloudiness LODs produce silky frosted glass!
+    const vp: any = viewportMipTexture(screenUV);
+    const bgSample = (lodLevel: any) => vp.level(lodLevel).rgb;
+    const bgLuma = smoothstep(0.03, 0.4, luminance(bgSample(float(5.0))));
+    opalShift = mix(
+      vec3(1.0),
+      mix(vec3(0.74, 0.9, 1.14), vec3(1.1, 0.95, 0.74), bgLuma),
+      u.opal,
+    );
+    backdropColor = bgSample(u.cloudiness);
+  } else {
+    opalShift = mix(vec3(1.0), vec3(0.92, 0.96, 1.06), u.opal.mul(0.5));
+  }
+
+  const finalAlbedo = baseAlbedoFromTint(u, tintAttr.xy).mul(tone).mul(opalShift);
+
+  // Transverse organic ring cuts along shaft
+  const evalCut = (seedK: number, chanceScale: number) => {
+    const r0 = fract(f.personality.mul(seedK));
+    const r1 = fract(f.personality.mul(seedK * 3.7 + 1.3));
+    const across = vDist
+      .sub(f.length.mul(mix(float(0.18), float(0.72), r1)))
+      .div(u.thickness.mul(0.1));
+    const inCut = exp(across.mul(across).negate())
+      .mul(u.cutDepth)
+      .mul(select(r0.lessThan(u.cuts.mul(chanceScale)), float(1.0), float(0.0)));
+    return { across, inCut };
+  };
+
+  const cutA = evalCut(13.7, 1.0);
+  const cutB = evalCut(29.3, 0.5);
+  const cutSlope = cutA.across
+    .mul(cutA.inCut)
+    .add(cutB.across.mul(cutB.inCut))
+    .mul(-1.6);
+  const cutShadow = clamp(cutA.inCut.add(cutB.inCut), 0.0, 1.0);
+  const bedAO = mix(u.shadeFloor, float(1.0), smoothstep(0.0, u.bedShade, vDist));
+
+  const mat = buildBioOpticalMaterial(
+    u,
+    finalAlbedo,
+    tintAttr.x,
+    bedAO.mul(cutShadow.mul(0.65).oneMinus()),
+    mix(float(0.6), float(1.3), vAlong),
+    vKnob,
+    tone,
+  );
+
+  mat.positionNode = spinePt.add(radialDir.mul(radius)).add(web1.stretch).add(web2.stretch);
+  const baseNormMix: any = mix(
+    mix(radialDir.sub(web1.flatten).sub(web2.flatten), f.outward, rootFlare.mul(0.85)) as any,
+    tangent,
+    capT.mul(capT),
+  );
+  const shapedNorm: any = (normalize(baseNormMix) as any)
+    .toVarying()
+    .add(tangent.toVarying().mul(cutSlope));
+  const finalNorm: any = normalize(shapedNorm);
+  mat.normalNode = transformNormalToView(finalNorm);
+  mat.clearcoatNormalNode = transformNormalToView(finalNorm);
+
+  if (enableBackdropTransmission && backdropColor) {
+    mat.backdropNode = backdropColor.mul(mix(vec3(1.0), finalAlbedo, 0.5));
+    // Centered at 1.0x around macroTranslucency = 0.80 for exact Theo parity
+    const transMul = mix(float(0.2), float(1.2), u.macroTranslucency);
+    mat.backdropAlphaNode = clamp(
+      u.seeThrough.mul(transMul).mul(vKnob.mul(u.knobMilk).oneMinus()),
+      0.0,
+      1.0,
+    );
+    mat.transparent = true;
+  }
+
+  return mat;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Phyllotactic Porcelain Scales / Petals Material (Florian Plate 12)
+// ---------------------------------------------------------------------------
+export function createScaleMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
+  const f = createInstanceFrame(u);
+  const tintAttr = attribute('tint', 'vec3');
+  const uCoord = positionGeometry.x; // [-0.5, 0.5] across petal width
+  const vCoord = positionGeometry.y; // [0, 1] root to tip
+
+  const tone = computePigmentTone(
+    u,
+    f.root.xyz,
+    attribute('budCentre', 'vec3'),
+    vCoord,
+    f.personality,
+  );
+
+  const scaleLen = f.length.mul(u.scaleSize).mul(unfurlFactor(u, f.personality));
+
+  // Rounded nacreous teardrop scale profile with crisp overlapping dome
+  const widthProfile = sin(clamp(vCoord, 0.0, 1.0).mul(Math.PI * 0.92)).mul(0.68);
+  const breathe = sin(u.time.mul(0.9).add(f.personality.mul(6.28))).mul(0.02);
+  const curl = pow(vCoord, 1.75).mul(u.scaleCurl.add(breathe)).mul(scaleLen);
+
+  // Coherent downward shingling tangent projected onto the local surface plane
+  const flowRef = select(abs(f.outward.y).lessThan(0.92), vec3(0.0, -1.0, 0.0), vec3(1.0, 0.0, 0.0));
+  const rawDown: any = flowRef.sub(f.outward.mul(dot(flowRef, f.outward)));
+  const downDir: any = normalize(rawDown);
+  const shingleDir: any = normalize(downDir.mul(0.88).add(f.outward.mul(0.38)));
+  const sideDir: any = normalize(cross(f.outward, shingleDir));
+  const liftDir: any = normalize(cross(shingleDir, sideDir));
+
+  // Subtle pillowy convex dome across scale width + length
+  const dome = float(0.25).sub(uCoord.mul(uCoord)).mul(0.32).mul(scaleLen);
+  const pos = f.rootNow
+    .add(shingleDir.mul(vCoord.mul(scaleLen)))
+    .add(sideDir.mul(uCoord.mul(widthProfile).mul(scaleLen).mul(2.0)))
+    .add(liftDir.mul(curl.add(dome)));
+
+  const surfNorm = normalize(
+    liftDir.add(sideDir.mul(uCoord.mul(0.55))).sub(shingleDir.mul(vCoord.mul(u.scaleCurl).mul(0.6))),
+  );
+
+  const vVary = vCoord.toVarying();
+  const scaleAO = mix(u.shadeFloor.mul(1.1), float(1.0), smoothstep(0.0, 0.65, vVary));
+  const albedo = baseAlbedoFromTint(u, tintAttr.xy).mul(tone);
+
+  const mat = buildBioOpticalMaterial(
+    u,
+    albedo,
+    tintAttr.x,
+    scaleAO,
+    mix(float(0.3), float(0.85), vVary),
+    float(0.15),
+    tone,
+    { sheenBoost: float(0.35) },
+  );
+  mat.side = THREE.DoubleSide;
+  mat.positionNode = pos;
+  const vN = surfNorm.toVarying();
+  mat.normalNode = transformNormalToView(vN);
+  mat.clearcoatNormalNode = transformNormalToView(vN);
+  return mat;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Dual-Mode Ocelli: Matte Porcelain Pearls (Plate 05) OR Concave Oil-Slick Cups (Plate 10)
+// ---------------------------------------------------------------------------
+export function createOcelliMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
+  const f = createInstanceFrame(u);
+  const tintAttr = attribute('tint', 'vec3');
+  const radius = f.length.mul(u.ocelliSize).mul(unfurlFactor(u, f.personality));
+
+  // Morph smoothly between smooth spherical pearl (ocelliRimGlow <= 0.4)
+  // and concave iridescent oil-slick sucker cup (ocelliRimGlow >= 0.7)
+  const isCup = smoothstep(0.35, 0.75, u.ocelliRimGlow);
+
+  const theta = positionGeometry.y.mul(Math.PI);
+  const c = cos(theta).negate(); // -1 at base, +1 at apex
+  const s = sin(theta);
+  const ring = f.acrossA.mul(positionGeometry.x).add(f.acrossB.mul(positionGeometry.z));
+
+  // Spherical porcelain pearl sitting proudly in velvet crevices above the bead bed
+  const pearlNorm = normalize(ring.mul(s).add(f.outward.mul(c)));
+  const pearlCenter = f.rootNow.add(f.outward.mul(radius.mul(0.72).add(0.015)));
+  const pearlPos = pearlCenter.add(pearlNorm.mul(radius));
+
+  // Concave iridescent saucer-cup profile (Florian Plate 10 oil-slick ocelli):
+  // Elevated cleanly above the matte charcoal bead carpet with raised glossy rim & recessed dimple
+  const cupT = positionGeometry.y; // 0=base, 0.52=raised outer lip, 1.0=recessed center pit
+  const lipBand = smoothstep(0.3, 0.58, cupT).mul(smoothstep(0.62, 0.92, cupT).oneMinus());
+  const cupRadial = mix(
+    sin(clamp(cupT.mul(1.45), 0.0, 1.0).mul(Math.PI * 0.5)).mul(1.25),
+    float(0.0),
+    smoothstep(0.55, 1.0, cupT),
+  );
+  const cupBaseLift = radius.mul(0.25).add(0.036);
+  const cupHeight = mix(
+    cupT.mul(0.58),
+    float(0.16),
+    smoothstep(0.58, 1.0, cupT),
+  ).add(lipBand.mul(0.18));
+  const cupPos = f.rootNow
+    .add(f.outward.mul(cupBaseLift))
+    .add(ring.mul(cupRadial.mul(radius)))
+    .add(f.outward.mul(cupHeight.mul(radius)));
+  const cupNorm = normalize(
+    mix(
+      normalize(ring.mul(0.82).add(f.outward.mul(0.58))),
+      normalize(f.outward.sub(ring.mul(0.62))),
+      smoothstep(0.48, 0.86, cupT),
+    ),
+  );
+
+  const finalPos = mix(pearlPos, cupPos, isCup);
+  const finalNorm = normalize(mix(pearlNorm, cupNorm, isCup));
+
+  const cupVary = positionGeometry.y.toVarying();
+  const lipHighlight = smoothstep(0.26, 0.6, cupVary).mul(smoothstep(0.68, 0.95, cupVary).oneMinus());
+
+  // Clean alabaster cream pearls (never muddied by dark body rootTone!)
+  // vs metallic pearlescent violet-silver oil-slick saucer rims!
+  const pearlAlbedo = u.accentColor.mul(tintAttr.y);
+  const cupAlbedo = mix(u.accentColor, u.secondaryAccentColor, lipHighlight.mul(0.75).add(0.15));
+  const albedo = mix(pearlAlbedo, cupAlbedo, isCup);
+
+  const cVary = c.toVarying();
+  const ocelliAO = mix(
+    mix(float(0.48), float(1.0), smoothstep(-0.35, 0.45, cVary)),
+    mix(float(0.45), float(1.0), smoothstep(0.0, 0.52, cupVary)).mul(
+      mix(float(1.0), float(0.35), smoothstep(0.72, 1.0, cupVary)),
+    ),
+    isCup,
+  );
+
+  const mat = buildBioOpticalMaterial(
+    u,
+    albedo,
+    float(1.0),
+    ocelliAO,
+    mix(float(0.45), float(0.85), isCup),
+    isCup,
+    vec3(1.0),
+    {
+      roughness: mix(u.accentRoughness, float(0.08), isCup),
+      clearcoat: mix(u.accentClearcoat, float(1.0), isCup),
+      clearcoatRoughness: mix(u.accentClearcoatRoughness, float(0.04), isCup),
+      iridescence: mix(float(0.05), float(1.0), isCup),
+      sheenBoost: mix(float(0.4), float(0.0), isCup),
+      matteShell: true,
+    },
+  );
+  // Subtle metallic specular sheen on oil-slick cups so thin-film rainbow interference pops brilliantly
+  mat.metalnessNode = isCup.mul(lipHighlight.mul(0.55).add(0.18));
+
+  mat.positionNode = finalPos;
+  const vN = finalNorm.toVarying();
+  mat.normalNode = transformNormalToView(vN);
+  mat.clearcoatNormalNode = transformNormalToView(vN);
+  return mat;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Organic Scalloped Hyperbolic Petal-Frills Material (zero sharp corners!)
+// ---------------------------------------------------------------------------
+export function createFrillMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
+  const f = createInstanceFrame(u);
+  const tintAttr = attribute('tint', 'vec3');
+  const uCoord = positionGeometry.x; // [-0.5, 0.5]
+  const vCoord = positionGeometry.y; // [0, 1]
+
+  const h = f.length.mul(u.frillHeight).mul(0.48);
+  const uAngle = uCoord.mul(Math.PI);
+  const fanWidth = sin(clamp(vCoord, 0.0, 1.0).mul(Math.PI * 0.86)).mul(0.85).add(0.15);
+  const radialEnv = cos(uAngle).max(0.0).pow(0.45);
+  const rOut = vCoord.mul(radialEnv).mul(h);
+
+  const wavePhase = uCoord
+    .mul(10.0)
+    .add(u.time.mul(u.waveSpeed.mul(3.5)))
+    .add(f.personality.mul(12.56));
+  const pleat = sin(wavePhase).mul(pow(vCoord, 1.6)).mul(h.mul(0.32)).mul(u.frillWave);
+
+  const pos = f.rootNow
+    .add(f.outward.mul(rOut))
+    .add(f.acrossA.mul(uCoord.mul(fanWidth).mul(h.mul(1.35))))
+    .add(f.acrossB.mul(pleat));
+
+  const surfNorm: any = normalize(
+    f.acrossB.add(f.acrossA.mul(cos(wavePhase).mul(pow(vCoord, 1.3)).mul(0.45))),
+  );
+
+  const vVary = vCoord.toVarying();
+  const tone = computePigmentTone(
+    u,
+    f.root.xyz,
+    attribute('budCentre', 'vec3'),
+    vVary,
+    f.personality,
+  );
+  const albedo = mix(u.accentColor, u.secondaryAccentColor, vVary.mul(0.65)).mul(tone);
+
+  const mat = buildBioOpticalMaterial(
+    u,
+    albedo,
+    tintAttr.x,
+    mix(u.shadeFloor, float(1.0), smoothstep(0.0, 0.55, vVary)),
+    mix(float(0.6), float(1.25), vVary),
+    float(0.2),
+    tone,
+    { iridescence: clamp(u.iridescence.add(0.28), 0.0, 1.0) },
+  );
+  mat.side = THREE.DoubleSide;
+  mat.positionNode = pos;
+  const vN = surfNorm.toVarying();
+  mat.normalNode = transformNormalToView(vN);
+  mat.clearcoatNormalNode = transformNormalToView(vN);
+  return mat;
+}

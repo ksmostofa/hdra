@@ -1,0 +1,318 @@
+import { MeshSSSNodeMaterial } from 'three/webgpu';
+import {
+  abs,
+  atan,
+  attribute,
+  clamp,
+  cos,
+  cross,
+  dot,
+  exp,
+  float,
+  fract,
+  max,
+  mix,
+  normalGeometry,
+  normalize,
+  positionGeometry,
+  pow,
+  sin,
+  smoothstep,
+  sqrt,
+  transformNormalToView,
+  vec3,
+  vec4,
+} from 'three/tsl';
+import type { HydraUniforms } from '../uniforms.js';
+
+/**
+ * Multi-bounce colored ambient occlusion (Jimenez et al.) so dark crevices stay richly saturated.
+ */
+function multiBounceAO(ao: any, albedo: any): any {
+  const a = albedo.mul(2.0404).sub(0.3324);
+  const b = albedo.mul(-4.7951).add(0.6417);
+  const c = albedo.mul(2.7552).add(0.6903);
+  return max(ao, a.mul(ao).add(b).mul(ao).add(c).mul(ao));
+}
+
+/**
+ * Staggered cubic ease-out organic unfurl envelope driven by `u.morphProgress` [0..1].
+ */
+function staggeredUnfurl(u: HydraUniforms, seed: any): any {
+  const localT = clamp(u.morphProgress.mul(1.42).sub(seed.mul(0.42)), 0.0, 1.0);
+  const inv = localT.oneMinus();
+  return float(1.0).sub(inv.mul(inv).mul(inv));
+}
+
+// ---------------------------------------------------------------------------
+// 1. Organ Smooth SDF Body Material (Pitch-Velvet Base Bed — Zero Plastic Skin!)
+// ---------------------------------------------------------------------------
+export function createOrganBodyMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
+  const mat = new MeshSSSNodeMaterial();
+  const cavityAO = attribute('cavityAO', 'float');
+
+  // Deep matte obsidian-indigo velvet bed underneath packed domes so crevices drop to rich near-black shadow
+  const baseColor = u.rootTone.mul(0.34);
+  const ao = clamp(cavityAO.mul(0.55), 0.04, 0.85);
+
+  mat.colorNode = baseColor.mul(multiBounceAO(ao, baseColor));
+  mat.aoNode = ao;
+  mat.roughnessNode = float(0.95);
+  mat.clearcoatNode = float(0.0);
+  mat.sheenNode = u.bodyColor.mul(0.08).mul(ao);
+  mat.sheenRoughnessNode = float(0.85);
+
+  mat.thicknessColorNode = baseColor.mul(ao).mul(0.12);
+  mat.thicknessScaleNode = float(0.25);
+  mat.thicknessAmbientNode = float(0.08);
+  mat.thicknessPowerNode = float(4.0);
+  mat.thicknessDistortionNode = float(0.6);
+  mat.thicknessAttenuationNode = float(1.6);
+
+  const worldPos = u.bodyMatrix.mul(vec4(positionGeometry, 1.0)).xyz;
+  const worldNorm = normalize(u.bodyMatrix.mul(vec4(normalGeometry, 0.0)).xyz).toVarying();
+  mat.positionNode = worldPos;
+  mat.normalNode = transformNormalToView(worldNorm);
+  return mat;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Organ Packed Tactile Felt / Velvet Pom-Pom Dome Material (Baked Contact Occlusion!)
+// ---------------------------------------------------------------------------
+export function createOrganDomeMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
+  const mat = new MeshSSSNodeMaterial();
+
+  const posRad = attribute('posRad', 'vec4'); // xyz seated root, w unit radius
+  const normAo = attribute('normalAo', 'vec4'); // xyz outward normal, w exact baked AO
+  const flowMix = attribute('flowMix', 'vec4'); // xyz tangent flow, w paletteMix [0..1]
+  const bentSeed = attribute('bentSeed', 'vec4'); // xyz bent normal, w personality seed
+
+  const isCup = smoothstep(4.5, 4.9, u.archetypeIndex); // 0 = saddle disc, 1 = coral velvet cup
+  const seed = bentSeed.w;
+  const unfurl = staggeredUnfurl(u, seed);
+
+  // Transform root & frame by gentle living body matrix
+  const rootWorld = u.bodyMatrix.mul(vec4(posRad.xyz, 1.0)).xyz;
+  const outward = normalize(u.bodyMatrix.mul(vec4(normAo.xyz, 0.0)).xyz);
+  const flowW = normalize(u.bodyMatrix.mul(vec4(flowMix.xyz, 0.0)).xyz);
+  const sideA = normalize(flowW.sub(outward.mul(dot(flowW, outward))));
+  const sideB = cross(outward, sideA);
+
+  // Organic micro-breathing sway along surface normal
+  const energy = mix(float(0.15), float(1.35), u.macroMotionEnergy);
+  const breathe = sin(u.time.mul(1.25).add(seed.mul(12.56)).add(rootWorld.x.mul(2.1)))
+    .mul(0.04)
+    .mul(energy);
+  const unitScale = mix(float(0.72), float(1.42), clamp(u.beadSize.div(3.0), 0.0, 1.0));
+  const r = posRad.w.mul(unitScale).mul(float(1.0).add(breathe)).mul(unfurl);
+
+  // Plump felt tuft dome (1.14x aspect on saddle disc; 1.68x tufted electric-violet papillae on cup outer crown!)
+  const domeAspect = mix(float(1.14), mix(float(1.15), float(1.68), flowMix.w), isCup);
+  const yT = positionGeometry.y;
+  const theta = yT.mul(Math.PI);
+  const c = cos(theta).negate(); // -1 at buried base, +1 at proud apex
+  const s = sin(theta);
+  const ring = sideA.mul(positionGeometry.x).add(sideB.mul(positionGeometry.z));
+  const domeOffset = ring.mul(s).add(outward.mul(c.mul(domeAspect)));
+  const domeCenter = rootWorld.add(outward.mul(r.mul(mix(float(0.88), float(1.05), isCup))));
+  const surfNorm = normalize(ring.mul(s).add(outward.mul(c.div(domeAspect))));
+
+  const vY = yT.toVarying();
+  const vMix = flowMix.w.toVarying();
+  const vBakedAO = normAo.w.toVarying();
+  const vSeed = seed.toVarying();
+  const vAz = atan(positionGeometry.z, positionGeometry.x).toVarying();
+
+  // Micro-flocked radial velvet pom-pom fiber texture (Target 1 macro tufts!)
+  const fiberWave = sin(vAz.mul(14.0).add(vSeed.mul(19.0)))
+    .mul(0.5)
+    .add(0.5)
+    .mul(sin(vY.mul(18.0).add(vSeed.mul(7.0))).mul(0.5).add(0.5));
+  const apexFlock = smoothstep(0.45, 0.95, vY);
+  const feltMicro = mix(float(0.9), float(1.12), fiberWave.mul(apexFlock));
+
+  // Rich two-tone biological carpet: pitch obsidian-plum recessed nodules -> powdery violet-periwinkle tufts
+  const toneJitter = fract(vSeed.mul(37.13)).mul(0.22).sub(0.11);
+  const darkBase = u.rootTone.mul(0.52);
+  const proudColor = mix(
+    u.bodyColor,
+    u.secondaryAccentColor,
+    clamp(vMix.mul(0.6).add(toneJitter).add(apexFlock.mul(0.16)), 0.0, 1.0),
+  );
+  const albedo = mix(darkBase, proudColor, smoothstep(0.18, 0.72, vMix)).mul(feltMicro);
+
+  // Deep crevice contact occlusion: buried root drops to near-black shadow, opening cleanly on dome crown
+  const baseContact = smoothstep(0.1, 0.62, vY);
+  const finalAO = clamp(
+    mix(vBakedAO.mul(0.24), mix(vBakedAO, float(1.0), float(0.28)), baseContact),
+    0.04,
+    1.0,
+  );
+
+  // Tactile powdery velvet felt surface (matte by default, gently satin when wetness is increased)
+  const rough = clamp(mix(float(0.92), float(0.46), u.macroWetness), 0.35, 0.98);
+  const coat = clamp(u.macroWetness.sub(0.55).mul(0.55), 0.0, 0.4);
+
+  mat.colorNode = albedo.mul(multiBounceAO(finalAO, albedo));
+  mat.aoNode = finalAO;
+  mat.roughnessNode = rough;
+  mat.clearcoatNode = coat;
+  mat.clearcoatRoughnessNode = float(0.42);
+
+  // Plush Charlie velvet felt sheen: soft powdery periwinkle halo at grazing angles (Target 1 & Target 6!)
+  const sheenTint = mix(albedo, vec3(0.84, 0.82, 1.0), 0.52);
+  mat.sheenNode = sheenTint.mul(mix(float(0.88), float(0.25), u.macroWetness)).mul(finalAO);
+  mat.sheenRoughnessNode = float(0.68);
+
+  // Subtle physical wrap-SSS (keeps felt shadows deep and saturated without washing out)
+  const sssAmt = mix(float(0.15), float(0.52), u.macroTranslucency);
+  mat.thicknessColorNode = albedo.mul(finalAO).mul(sssAmt);
+  mat.thicknessDistortionNode = float(0.68);
+  mat.thicknessPowerNode = float(3.4);
+  mat.thicknessScaleNode = float(0.75);
+  mat.thicknessAmbientNode = float(0.18);
+  mat.thicknessAttenuationNode = float(1.45);
+
+  mat.positionNode = domeCenter.add(domeOffset.mul(r));
+  const vNorm = surfNorm.toVarying();
+  mat.normalNode = transformNormalToView(vNorm);
+  mat.clearcoatNormalNode = transformNormalToView(vNorm);
+  return mat;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Organ Sculpted Curved Finger Material
+//    - velvet_saddle_disc (Target 1/2): translucent smoky-umber -> honey-amber arching rim palisade
+//    - coral_velvet_cup   (Target 6L):  dense matte velvety coral-vermilion inner curtain
+// ---------------------------------------------------------------------------
+export function createOrganFingerMaterial(u: HydraUniforms): MeshSSSNodeMaterial {
+  const mat = new MeshSSSNodeMaterial();
+
+  const posRad = attribute('posRad', 'vec4'); // xyz seated root, w finger radius
+  const normAo = attribute('normalAo', 'vec4'); // xyz outward normal, w baked contact AO
+  const flowMix = attribute('flowMix', 'vec4'); // xyz arching flow tangent, w pigment variation
+  const bentSeed = attribute('bentSeed', 'vec4'); // w personality seed
+
+  const isCup = smoothstep(4.5, 4.9, u.archetypeIndex); // 0 = Target 1/2 amber comb, 1 = Target 6L coral curtain
+  const seed = bentSeed.w;
+  const unfurl = staggeredUnfurl(u, seed);
+
+  const rootWorld = u.bodyMatrix.mul(vec4(posRad.xyz, 1.0)).xyz;
+  const outward = normalize(u.bodyMatrix.mul(vec4(normAo.xyz, 0.0)).xyz);
+  const flowW = normalize(u.bodyMatrix.mul(vec4(flowMix.xyz, 0.0)).xyz);
+  const flowOrtho = normalize(flowW.sub(outward.mul(dot(flowW, outward))));
+  const sideDir = normalize(cross(outward, flowOrtho));
+
+  const t = positionGeometry.y; // [0..1] root to rounded fingertip
+  const reachScale = mix(float(0.68), float(1.38), clamp(u.forkSpread.div(1.2), 0.0, 1.0));
+  const lenMult = mix(float(9.8), float(8.8), isCup);
+  const fingerLen = posRad.w.mul(lenMult).mul(reachScale).mul(unfurl);
+  const baseRadius = posRad.w
+    .mul(mix(float(0.86), float(1.16), seed))
+    .mul(float(0.25).add(unfurl.mul(0.75)));
+
+  // Gentle organic current sway along tips
+  const energy = mix(float(0.15), float(1.35), u.macroMotionEnergy);
+  const wavePhase = u.time.mul(1.1).add(seed.mul(14.2)).sub(rootWorld.x.mul(1.8));
+  const swaySide = sin(wavePhase).mul(0.045).mul(u.sway).mul(energy);
+  const swayArch = cos(wavePhase.mul(0.85)).mul(0.032).mul(u.sway).mul(energy);
+
+  // Target 1/2: crisp hugging outward comb; Target 6L: fleshy hugging matte coral folds draping smoothly over lip!
+  const archCurl = mix(float(0.55), float(1.2), clamp(u.stiff.oneMinus(), 0.0, 1.0));
+  const evalCurve = (s: any) => {
+    const outLift = mix(float(0.56), float(0.22), isCup);
+    const flowSweep = mix(float(0.82), float(0.84), isCup);
+    const outDist = sin(s.mul(Math.PI * 0.65)).mul(fingerLen.mul(outLift));
+    const flowDist = pow(s, mix(float(1.28), float(1.08), isCup)).mul(
+      fingerLen.mul(flowSweep).mul(archCurl),
+    );
+    return rootWorld
+      .add(outward.mul(outDist))
+      .add(flowOrtho.mul(flowDist.add(swayArch.mul(s).mul(s))))
+      .add(sideDir.mul(swaySide.mul(s).mul(s)));
+  };
+
+  const spinePt = evalCurve(t);
+  const tangent = normalize(evalCurve(t.add(0.03)).sub(spinePt));
+  const ringU = normalize(sideDir.sub(tangent.mul(dot(sideDir, tangent))));
+  const ringV = cross(ringU, tangent);
+  const radialDir = ringU.mul(positionGeometry.x).add(ringV.mul(positionGeometry.z));
+
+  // Smooth plump rounded fingertip (capRound) — fleshy soft tips on matte coral cup!
+  const tipSpan = float(0.18);
+  const capT = clamp(t.sub(float(1.0).sub(tipSpan)).div(tipSpan), 0.0, 1.0);
+  const capRound = sqrt(max(float(1.0).sub(capT.mul(capT)), 0.0001));
+  const profile = mix(float(1.08), mix(float(0.78), float(0.92), isCup), t).mul(capRound);
+
+  // Target 1 macro detail: delicate transverse joint crease band on amber rim fingers (muted on matte coral cup)
+  const vT = t.toVarying();
+  const vSeed = seed.toVarying();
+  const vMix = flowMix.w.toVarying();
+  const creasePos = mix(float(0.36), float(0.66), fract(vSeed.mul(7.31)));
+  const creaseDist = vT.sub(creasePos).mul(30.0);
+  const creaseBand = exp(creaseDist.mul(creaseDist).negate()).mul(isCup.oneMinus());
+  const creaseSlope = creaseDist.mul(creaseBand).mul(-0.65);
+
+  // Authentic material pigment gradient:
+  // - Saddle Disc (Target 1/2): deep smoky espresso-umber curved shaft -> warm translucent honey-amber tip!
+  // - Coral Cup   (Target 6L):  deep shadowed crimson-mahogany throat base -> rich matte vermilion-coral curtain!
+  const rootMult = mix(float(0.46), float(0.38), isCup);
+  const rootColor = u.accentColor.mul(rootMult);
+  const midColor = u.accentColor;
+  const tipBlend = smoothstep(0.42, 0.96, vT);
+  const tipColor = mix(midColor, u.warmTone, tipBlend.mul(mix(float(0.88), float(0.45), isCup)));
+  // Delicate pale amber-ring highlight along the transverse joint crease (Target 1!)
+  const ringHighlight = creaseBand.mul(0.28).mul(smoothstep(0.15, 0.85, abs(creaseDist).oneMinus()));
+  const albedo = mix(rootColor, tipColor, smoothstep(0.06, 0.68, vT))
+    .mul(mix(float(0.86), float(1.12), vMix))
+    .add(u.warmTone.mul(ringHighlight));
+
+  // Baked neighbor contact AO + deep throat/root crevice shadowing
+  const vBakedAO = normAo.w.toVarying();
+  const rootAO = mix(float(0.18), float(1.0), smoothstep(0.0, 0.42, vT));
+  const finalAO = clamp(
+    mix(vBakedAO, float(1.0), smoothstep(0.35, 0.9, vT).mul(0.5))
+      .mul(rootAO)
+      .mul(creaseBand.mul(0.35).oneMinus()),
+    0.05,
+    1.0,
+  );
+
+  // Target 1/2 amber fingers: satin translucent horn/resin; Target 6L coral curtain: MATTE VELVETY RUBBER/FELT!
+  const amberRough = clamp(mix(float(0.44), float(0.18), u.macroWetness), 0.14, 0.68);
+  const cupRough = clamp(mix(float(0.86), float(0.54), u.macroWetness), 0.45, 0.94);
+  const rough = mix(amberRough, cupRough, isCup);
+  const coat = mix(clamp(mix(float(0.18), float(0.75), u.macroWetness), 0.0, 0.85), float(0.0), isCup);
+
+  mat.colorNode = albedo.mul(multiBounceAO(finalAO, albedo));
+  mat.aoNode = finalAO;
+  mat.roughnessNode = rough;
+  mat.clearcoatNode = coat;
+  mat.clearcoatRoughnessNode = float(0.22);
+
+  // Plush matte coral velvet sheen on Target 6L (zero plastic glare!)
+  mat.sheenNode = mix(albedo, vec3(1.0, 0.72, 0.62), 0.35).mul(isCup.mul(0.65)).mul(finalAO);
+  mat.sheenRoughnessNode = float(0.72);
+
+  // Warm translucent honey-amber backlit SSS on tips (subtle soft scatter on matte coral cup)
+  const sssTip = mix(float(0.18), mix(float(1.15), float(0.55), isCup), smoothstep(0.3, 0.96, vT)).mul(
+    mix(float(0.25), float(1.0), u.macroTranslucency),
+  );
+  mat.thicknessColorNode = mix(albedo, u.warmTone, 0.45).mul(finalAO).mul(sssTip);
+  mat.thicknessDistortionNode = float(0.72);
+  mat.thicknessPowerNode = float(3.0);
+  mat.thicknessScaleNode = mix(float(1.15), float(0.95), u.isLightStudio);
+  mat.thicknessAmbientNode = float(0.22);
+  mat.thicknessAttenuationNode = float(1.25);
+
+  const surfNorm = normalize(
+    normalize(mix(radialDir, tangent, capT.mul(capT)))
+      .toVarying()
+      .add(tangent.toVarying().mul(creaseSlope)),
+  );
+
+  mat.positionNode = spinePt.add(radialDir.mul(baseRadius.mul(profile)));
+  mat.normalNode = transformNormalToView(surfNorm);
+  mat.clearcoatNormalNode = transformNormalToView(surfNorm);
+  return mat;
+}

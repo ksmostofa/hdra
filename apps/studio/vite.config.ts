@@ -7,9 +7,15 @@ export default defineConfig({
   resolve: {
     conditions: ['development'],
   },
+  optimizeDeps: {
+    exclude: ['@hydra/engine', '@hydra/genome'],
+  },
   server: {
     port: 5173,
     strictPort: false,
+    fs: {
+      allow: ['../..'],
+    },
   },
   build: {
     target: 'es2022',

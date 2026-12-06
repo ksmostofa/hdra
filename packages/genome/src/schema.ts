@@ -11,6 +11,8 @@ export const ArchetypeSchema = z.enum([
   'nudibranch_ribbon',
   'branching_coral',
   'segmented_colony',
+  'velvet_saddle_disc',
+  'coral_velvet_cup',
 ]);
 export type CreatureArchetype = z.infer<typeof ArchetypeSchema>;
 
