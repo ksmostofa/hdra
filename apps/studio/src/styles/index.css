@@ -127,7 +127,21 @@
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
 }
 
+/* Phone bottom sheet: near-opaque so the creature behind never bleeds through the controls */
+@media (max-width: 639px) {
+  .hydra-sheet {
+    background: var(--background);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
 @media (pointer: coarse) {
+  /* Comfortable tap targets in the floating dock */
+  .hydra-dock .hydra-btn {
+    min-height: 36px;
+  }
+
   .hydra-range {
     height: 28px;
   }

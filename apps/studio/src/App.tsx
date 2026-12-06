@@ -15,7 +15,12 @@ import {
   type LightingMode,
   type SurfaceModules,
 } from '@hydra/genome';
-import { HydraEngine, type HydraEngineStats } from '@hydra/engine';
+import {
+  HydraEngine,
+  persistQualityPreference,
+  type GpuTier,
+  type HydraEngineStats,
+} from '@hydra/engine';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 function resolveInitialGenome(): CreatureGenome {
@@ -25,6 +30,14 @@ function resolveInitialGenome(): CreatureGenome {
   }
   return getDefaultPreset().genome;
 }
+
+const QUALITY_OPTIONS: ReadonlyArray<{ tier: GpuTier; label: string; hint: string }> = [
+  { tier: 'high', label: 'Ultra', hint: 'Full detail, depth of field, bloom, up to 2x pixel density' },
+  { tier: 'medium', label: 'Balanced', hint: 'Lighter geometry, keeps depth of field and bloom' },
+  { tier: 'mobile', label: 'Fast', hint: 'Lightest geometry, no depth of field or bloom' },
+];
+
+const QUALITY_LABEL: Record<GpuTier, string> = { high: 'Ultra', medium: 'Balanced', mobile: 'Fast' };
 
 const ARCHETYPE_SHORT: Record<CreatureArchetype, string> = {
   budding_colony: 'colony',
@@ -237,6 +250,7 @@ export function App() {
       captureFrame: (angle?: 'front' | 'three_quarter' | 'macro' | 'top' | 'profile') =>
         engineRef.current?.captureFrame({ format: 'png', angle }),
       advanceSimulation: (seconds: number) => engineRef.current?.advanceSimulation(seconds),
+      setQualityTier: (tier: GpuTier) => engineRef.current?.setQualityTier(tier),
       getCapabilities: () => engineRef.current?.capabilities ?? null,
     };
     (window as unknown as { __HYDRA__?: typeof api }).__HYDRA__ = api;
@@ -469,6 +483,7 @@ export function App() {
         {stats && (
           <span className="mono shrink-0 text-[11px] opacity-65" style={{ color: 'var(--foreground)' }}>
             {stats.backend === 'webgpu' ? 'GPU' : 'GL2'} · {stats.fps}
+            {stats.gpuTier !== 'high' ? ` · ${QUALITY_LABEL[stats.gpuTier]}` : ''}
           </span>
         )}
       </header>
@@ -478,7 +493,7 @@ export function App() {
       {!hideUi && drawerOpen && (
         <aside
           aria-label="Sculpt controls"
-          className="hydra-glass fixed right-3 bottom-[calc(4.5rem+env(safe-area-inset-bottom))] left-3 z-20 flex max-h-[50dvh] flex-col gap-4 overflow-y-auto overscroll-contain rounded-2xl p-4 text-xs sm:top-4 sm:right-4 sm:bottom-20 sm:left-auto sm:max-h-none sm:w-[276px] sm:gap-5"
+          className="hydra-glass hydra-sheet fixed right-3 bottom-[calc(4.5rem+env(safe-area-inset-bottom))] left-3 z-20 flex max-h-[50dvh] flex-col gap-4 overflow-y-auto overscroll-contain rounded-2xl p-4 text-xs sm:top-4 sm:right-4 sm:bottom-20 sm:left-auto sm:max-h-none sm:w-[276px] sm:gap-5"
         >
           <div className="flex items-center justify-between">
             <span className="font-medium tracking-[-0.01em]" style={{ color: 'var(--ink)' }}>
@@ -523,6 +538,40 @@ export function App() {
               </button>
             </div>
           </div>
+
+          {/* Render Quality */}
+          {stats && (
+            <section className="flex flex-col gap-2">
+              <span className="text-[11px] font-medium" style={{ color: 'var(--foreground)' }}>
+                Render Quality
+              </span>
+              <div role="radiogroup" aria-label="Render quality" className="grid grid-cols-3 gap-1.5">
+                {QUALITY_OPTIONS.map((item) => {
+                  const active = stats.gpuTier === item.tier;
+                  return (
+                    <button
+                      key={item.tier}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      title={item.hint}
+                      onClick={() => {
+                        persistQualityPreference(item.tier);
+                        engineRef.current?.setQualityTier(item.tier);
+                      }}
+                      className="cursor-pointer rounded-lg px-2 py-1.5 text-center text-[11px] font-medium transition-colors"
+                      style={{
+                        background: active ? 'var(--ink)' : 'var(--surface)',
+                        color: active ? 'var(--background)' : 'var(--ink)',
+                      }}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
 
           {/* Body Plan */}
           <section className="flex flex-col gap-2">
@@ -713,7 +762,7 @@ export function App() {
           <div
             role="listbox"
             aria-label="Species specimens"
-            className="hydra-glass pointer-events-auto absolute bottom-full left-1/2 mb-2 max-h-[55dvh] w-[min(18rem,calc(100vw-24px))] -translate-x-1/2 overflow-y-auto overscroll-contain rounded-2xl p-1.5 sm:left-0 sm:w-72 sm:translate-x-0"
+            className="hydra-glass hydra-sheet pointer-events-auto absolute bottom-full left-1/2 mb-2 max-h-[55dvh] w-[min(18rem,calc(100vw-24px))] -translate-x-1/2 overflow-y-auto overscroll-contain rounded-2xl p-1.5 sm:left-0 sm:w-72 sm:translate-x-0"
           >
             {SPECIES_PRESETS.map((preset) => {
               const active = genome.presetId === preset.id;
@@ -792,7 +841,7 @@ export function App() {
                 boxShadow: 'inset 0 0 0 1px var(--border-strong)',
               }}
             />
-            <span className="max-w-[5.75rem] truncate tracking-[-0.01em] sm:max-w-40">{genome.name}</span>
+            <span className="hidden max-w-40 truncate tracking-[-0.01em] sm:inline">{genome.name}</span>
             <svg
               width="10"
               height="10"

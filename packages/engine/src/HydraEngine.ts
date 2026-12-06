@@ -7,9 +7,11 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { WebGPURenderer } from 'three/webgpu';
 import {
   detectWebGpuSupport,
+  getLodProfile,
   predictInitialLod,
   probeCapabilities,
   resolveRequestedBackend,
+  type GpuTier,
   type LodProfile,
   type RendererBackendKind,
   type RendererCapabilities,
@@ -283,7 +285,7 @@ export class HydraEngine {
   private readonly controls: OrbitControls;
   private readonly uniforms: HydraUniforms;
   private readonly lighting: StudioLightingController;
-  private readonly post: HydraPostPipeline;
+  private post: HydraPostPipeline;
   private readonly workerClient: GeometryWorkerClient;
   private readonly creatureGroup: THREE.Group;
   private readonly onStats?: (stats: HydraEngineStats) => void;
@@ -645,6 +647,36 @@ export class HydraEngine {
 
   getGenome(): CreatureGenome {
     return this.genome;
+  }
+
+  /** Live-switch render quality tier ('high' = Ultra, 'medium' = Balanced, 'mobile' = Fast) without reload. */
+  setQualityTier(tier: GpuTier): void {
+    if (this.disposed || this.capabilities.gpuTier === tier) return;
+    const nextLod = getLodProfile(tier);
+    const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const nextDpr = Math.min(rawDpr, nextLod.maxDpr);
+
+    this.capabilities.gpuTier = tier;
+    this.capabilities.lod = nextLod;
+    this.capabilities.devicePixelRatio = nextDpr;
+    this.uniforms.radiusCompensation.value = nextLod.radiusCompensation;
+
+    this.renderer.setPixelRatio(nextDpr);
+    const width = Math.max(1, this.canvas.clientWidth || window.innerWidth);
+    const height = Math.max(1, this.canvas.clientHeight || window.innerHeight);
+    this.renderer.setSize(width, height, false);
+
+    this.post.dispose();
+    this.post = createPostPipeline(
+      this.renderer,
+      this.scene,
+      this.camera,
+      this.uniforms,
+      nextLod,
+    );
+
+    this.emitStats();
+    void this.rebuildGeometryImmediate(this.genome);
   }
 
   async captureFrame(options?: {
